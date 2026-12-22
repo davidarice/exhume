@@ -55,6 +55,7 @@ class Face:
     size: int
     color: tuple  # red, green, blue, each 0-255
     font: str
+    font_id: int = 0  # Boris face id. Synthetic faces leave this at 0.
 
 
 @dataclass(frozen=True)
@@ -69,20 +70,28 @@ class LineStyle:
 class Title:
     text: str
     faces: tuple
+    runs: tuple = ()  # (face index, exclusive end) across ``text``, or empty
 
     def lines(self):
         return self.text.split("\n")
 
-    def line_styles(self):
-        """One style per line.
+    def styled_lines(self):
+        """One tuple of pieces per line, left to right.
 
-        When Boris stored one face per line, use them in order. Extra faces are
-        the 3D sides of the same letters; the size used for every line is then
-        the most common one, and a tie takes the larger size.
+        A run list is how Boris records a size change, including one in the
+        middle of a line. A line break can carry a face of its own; that face
+        is not drawn. With no run list, one face per line is used when the
+        counts match, and otherwise every line uses the most common size.
+        A tie takes the larger size. A blank line keeps an empty piece so the
+        stack still has a gap.
         """
         lines = self.lines()
         if not lines:
             return []
+        if self.runs and self.faces:
+            styled = _styled_from_runs(self.text, self.faces, self.runs)
+            if styled:
+                return styled
         if self.faces and len(self.faces) == len(lines):
             chosen = self.faces
         else:
@@ -90,18 +99,36 @@ class Title:
             font = _largest_font(self.faces)
             color = self.faces[0].color if self.faces else (235, 235, 235)
             chosen = tuple(Face(size, color, font) for _ in lines)
-        return [LineStyle(line, face.size, face.font, face.color)
+        return [(LineStyle(line, face.size, face.font, face.color),)
                 for line, face in zip(lines, chosen)]
 
-    def editable(self):
-        """One font and one size for an editor that has a single text style.
+    def line_styles(self):
+        """One style per line. A line of several pieces reports the longest."""
+        styles = []
+        for pieces in self.styled_lines():
+            if len(pieces) == 1:
+                styles.append(pieces[0])
+                continue
+            main = max(pieces, key=lambda piece: (len(piece.text), piece.size))
+            styles.append(LineStyle(
+                "".join(piece.text for piece in pieces),
+                main.size, main.font, main.color))
+        return styles
 
-        The size is the largest line size. The font is the face Boris marked
-        as the largest, which is the title face when a card mixes fonts.
+    def editable(self):
+        """One font and one size.
+
+        Resolve's Text generator has a single Size, so a card that mixes
+        sizes uses the largest piece that is actually drawn. A face that only
+        styles a line break does not count.
         """
-        styles = self.line_styles()
-        size = max(style.size for style in styles)
-        return self.text, size, styles[0].color, _largest_font(self.faces)
+        styles = [style for style in self.line_styles() if style.text]
+        if not styles:
+            styles = self.line_styles()
+        if not styles:
+            return self.text, 36, (235, 235, 235), "Helvetica"
+        biggest = max(styles, key=lambda style: style.size)
+        return self.text, biggest.size, styles[0].color, biggest.font
 
 
 @dataclass(frozen=True)
@@ -160,7 +187,8 @@ def parse_title(blob):
     # The card's words are one length-prefixed string. Shorter hits are scraps
     # of the same record read on a bad alignment.
     text = max(texts, key=len)
-    return Title(text, tuple(_faces(blob)))
+    faces = tuple(_faces(blob))
+    return Title(text, faces, _style_runs(blob, text, faces))
 
 
 def rewrite(xml, mode, stem="sequence"):
@@ -251,6 +279,7 @@ def _faces(data):
     limit = len(data)
     while i + 16 < limit:
         if data[i:i + 2] == b"\x00\x04":
+            font_id = int.from_bytes(data[i + 2:i + 4], "little")
             size = data[i + 6]
             red = int.from_bytes(data[i + 7:i + 9], "little")
             green = int.from_bytes(data[i + 9:i + 11], "little")
@@ -265,11 +294,128 @@ def _faces(data):
                 except UnicodeDecodeError:
                     name = ""
                 if _FONT_NAME.match(name):
-                    found.append(Face(size, (red, green, blue), name))
+                    found.append(Face(size, (red, green, blue), name, font_id))
                     i = end
                     continue
         i += 1
     return found
+
+
+def _style_runs(data, text, faces):
+    """``(face index, exclusive end)`` for the whole text, or ``()``.
+
+    After the length-prefixed words, Boris stores one compact style per face
+    and then the runs. A run is a face index and the character it stops
+    before. The last run is a face index on its own and continues to the end.
+    Ends count the line break. A break often has its own face, which is why
+    the face list is not one entry per line.
+
+    Nothing here is guessed into a title the records do not describe. A card
+    this cannot read keeps the single-size fallback.
+    """
+    if not text or not faces:
+        return ()
+    stored = text.replace("\n", "\r").encode("utf-16-le")
+    at = data.find(len(stored).to_bytes(2, "little") + stored)
+    if at < 0:
+        return ()
+    pos = at + 2 + len(stored)
+    if pos + 11 > len(data):
+        return ()
+    zero, nbytes, marker, count, count_again = struct.unpack_from("<HHHHH", data, pos)
+    flag = data[pos + 10]
+    count = int(count)
+    if (zero != 0 or marker != 1 or flag != 1 or count != count_again
+            or count != len(faces) or nbytes != 20 + 4 * count):
+        return ()
+    pos += 11
+    for face in faces:
+        if pos + 17 > len(data):
+            return ()
+        record = data[pos:pos + 17]
+        font_id = int.from_bytes(record[6:8], "little")
+        size = record[10]
+        color = tuple(int.from_bytes(record[11 + 2 * channel:13 + 2 * channel], "little")
+                      for channel in range(3))
+        if (record[:6] != b"\x00\x01\x00\x0c\x00\x00" or record[8:10] != b"\x00\x00"
+                or font_id != face.font_id or size != face.size or color != face.color):
+            return ()
+        pos += 17
+    if data[pos:pos + 3] != b"\x00\x00\x00":
+        return ()
+    pos += 3
+    runs = []
+    cursor = 0
+    limit = len(text)
+    while cursor < limit:
+        if pos + 2 > len(data):
+            return ()
+        style = int.from_bytes(data[pos:pos + 2], "little")
+        if style >= count:
+            return ()
+        if pos + 4 <= len(data):
+            end = int.from_bytes(data[pos + 2:pos + 4], "little")
+            if cursor < end <= limit:
+                runs.append((style, end))
+                pos += 4
+                cursor = end
+                continue
+        runs.append((style, limit))
+        cursor = limit
+        break
+    if cursor != limit or not runs:
+        return ()
+    return tuple(runs)
+
+
+def _span_face(spans, index, default):
+    for start, end, face in spans:
+        if start <= index < end:
+            return face
+    return default
+
+
+def _styled_from_runs(text, faces, runs):
+    spans = []
+    start = 0
+    for style, end in runs:
+        if style >= len(faces) or end < start:
+            return []
+        spans.append((start, end, faces[style]))
+        start = end
+    lines = []
+    pos = 0
+    for line in text.split("\n"):
+        end = pos + len(line)
+        pieces = []
+        for span_start, span_end, face in spans:
+            lo = max(span_start, pos)
+            hi = min(span_end, end)
+            if lo >= hi:
+                continue
+            chunk = line[lo - pos:hi - pos]
+            if (pieces and pieces[-1].size == face.size
+                    and pieces[-1].font == face.font
+                    and pieces[-1].color == face.color):
+                previous = pieces[-1]
+                pieces[-1] = LineStyle(previous.text + chunk, face.size, face.font, face.color)
+            else:
+                pieces.append(LineStyle(chunk, face.size, face.font, face.color))
+        if not pieces:
+            face = None
+            for earlier in reversed(lines):
+                for piece in reversed(earlier):
+                    if piece.text:
+                        face = piece
+                        break
+                if face is not None:
+                    break
+            if face is None:
+                face = _span_face(spans, max(pos - 1, 0), faces[0])
+            pieces.append(LineStyle("", face.size, face.font, face.color))
+        lines.append(tuple(pieces))
+        pos = end + 1
+    return lines
 
 
 def _modal_size(faces):
@@ -768,14 +914,42 @@ def _tail_lines(elements, filters):
     return lines
 
 
+def _style_segments(title, height, scale):
+    """``(character index, font, pixels, color)`` for Premiere's style runs.
+
+    A line break keeps the style before it, so a face that Boris stored only
+    on the break does not become its own run.
+    """
+    segments = []
+    index = 0
+    lines = title.styled_lines()
+    for line_index, pieces in enumerate(lines):
+        for piece in pieces:
+            if not piece.text:
+                continue
+            segments.append((
+                index,
+                piece.font or "Helvetica",
+                _font_pixels(piece.size, height, scale),
+                piece.color,
+            ))
+            index += len(piece.text)
+        if line_index != len(lines) - 1:
+            index += 1
+    if not segments:
+        segments.append((0, "Helvetica", _font_pixels(36, height, scale), (235, 235, 235)))
+    if segments[0][0] != 0:
+        _index, font, pixels, color = segments[0]
+        segments[0] = (0, font, pixels, color)
+    return segments
+
+
 def _as_graphic(item, title, elements, motion, width, height, number):
     """Premiere's GraphicAndType record. Position is Premiere's 0-1 frame."""
-    words, size, color, font = title.editable()
-    px = _font_pixels(size, height, motion.scale)
     # Premiere's origin is the top-left. Final Cut's center is the middle.
     pos_x = 0.5 + motion.horiz
     pos_y = 0.5 + motion.vert
-    value = _graphic_value(words, font, px, color)
+    value = _graphic_value(title.text, _style_segments(title, height, motion.scale))
     label = _xml_escape(title.lines()[0])
     file_id = "exhume-title-%02d" % number
     duration = _pick(elements, "duration") or "<duration>1</duration>"
@@ -829,14 +1003,32 @@ def _num(value):
     return text or "0"
 
 
-def _graphic_value(words, font, pixels, color):
+def _param_values(segments, pick, index_as_float):
+    """One entry each time ``pick`` changes. The index is where that value starts."""
+    values = []
+    previous = None
+    for index, font, pixels, color in segments:
+        value = pick(font, pixels, color)
+        if values and value == previous:
+            continue
+        number = float(index) if index_as_float else int(index)
+        values.append([number, value])
+        previous = value
+    return values
+
+
+def _packed_color(color):
+    red, green, blue = color
+    return float((red << 16) | (green << 8) | blue)
+
+
+def _graphic_value(words, segments):
     """Base64 source text in the form Premiere's 2018-era graphics import reads.
 
     A short binary prefix, then UTF-16LE JSON. Newer Premiere builds use a
     different binary document; this is the form published importers still write.
+    A second size is another ``mParamValues`` entry at the character it starts.
     """
-    red, green, blue = color
-    fill = (red << 16) | (green << 8) | blue
     data = {
         "mTextParam": {
             "mAlignment": 2.0,
@@ -864,11 +1056,14 @@ def _graphic_value(words, font, pixels, color):
                 "mCapsOption": {"mParamValues": [[0.0, 0.0]]},
                 "mFauxBold": {"mParamValues": [[0, False]]},
                 "mFauxItalic": {"mParamValues": [[0, False]]},
-                "mFillColor": {"mParamValues": [[0.0, float(fill)]]},
+                "mFillColor": {"mParamValues": _param_values(
+                    segments, lambda font, pixels, color: _packed_color(color), True)},
                 "mFillOverStroke": {"mParamValues": [[0, True]]},
                 "mFillVisible": {"mParamValues": [[0, True]]},
-                "mFontName": {"mParamValues": [[0, font]]},
-                "mFontSize": {"mParamValues": [[0.0, float(pixels)]]},
+                "mFontName": {"mParamValues": _param_values(
+                    segments, lambda font, pixels, color: font, False)},
+                "mFontSize": {"mParamValues": _param_values(
+                    segments, lambda font, pixels, color: float(pixels), True)},
                 "mKerning": {"mParamValues": [[0.0, 0.0]]},
                 "mStrokeVisible": {"mParamValues": [[0, False]]},
                 "mStrokeWidth": {"mParamValues": [[0.0, 0.0]]},
@@ -1058,6 +1253,80 @@ def _metrics(font):
     return float(box[3] - box[1]), 0.0
 
 
+_EM_FRACTIONS = {}
+
+
+def _em_fractions(font_name):
+    """Hhea ascent, hhea descent and typographic ascent, as fractions of the em.
+
+    Pillow draws from the hhea ascent. Photoshop's area text puts the baseline
+    one typographic ascent below the top of the box, and for some faces that
+    ascent is shorter, so a box lined up on the hhea top paints the words high.
+    """
+    cached = _EM_FRACTIONS.get(font_name)
+    if cached is not None or font_name in _EM_FRACTIONS:
+        return cached
+    found = find_font(font_name)
+    parsed = _read_em_fractions(found) if found else None
+    _EM_FRACTIONS[font_name] = parsed
+    return parsed
+
+
+def _read_em_fractions(found):
+    path, index = found
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None
+    if data[:4] == b"ttcf":
+        count = struct.unpack_from(">I", data, 8)[0]
+        if index < 0 or index >= count:
+            return None
+        origin = struct.unpack_from(">%dI" % count, data, 12)[index]
+    else:
+        origin = 0
+    if origin + 12 > len(data):
+        return None
+    tables = {}
+    count = struct.unpack_from(">H", data, origin + 4)[0]
+    cursor = origin + 12
+    for _ in range(count):
+        if cursor + 16 > len(data):
+            return None
+        tag, _checksum, offset, _length = struct.unpack_from(">4sIII", data, cursor)
+        tables[tag] = offset
+        cursor += 16
+
+    def short(offset, signed):
+        if offset < 0 or offset + 2 > len(data):
+            return None
+        return struct.unpack_from(">h" if signed else ">H", data, offset)[0]
+
+    head = tables.get(b"head")
+    hhea = tables.get(b"hhea")
+    os2 = tables.get(b"OS/2")
+    if head is None or hhea is None:
+        return None
+    units = short(head + 18, False)
+    hhea_ascent = short(hhea + 4, True)
+    hhea_descent = short(hhea + 6, True)
+    if not units or hhea_ascent is None or hhea_descent is None:
+        return None
+    typo = short(os2 + 68, True) if os2 is not None else None
+    if not typo or typo <= 0:
+        typo = hhea_ascent
+    return (hhea_ascent / units, abs(hhea_descent) / units, typo / units)
+
+
+def _typo_ascent(font_name, pixels):
+    """Pixels from the top of a Photoshop text box down to the baseline."""
+    fractions = _em_fractions(font_name)
+    if not fractions:
+        return float(pixels)
+    return fractions[2] * float(pixels)
+
+
 def _text_width(font, text):
     if not text:
         return 0.0
@@ -1067,44 +1336,67 @@ def _text_width(font, text):
     return float(box[2] - box[0])
 
 
+def _prepare_lines(title, motion, height):
+    """Each line is its pieces, measured. Pieces on one line share a baseline."""
+    prepared = []
+    for pieces in title.styled_lines():
+        drawn = []
+        for style in pieces:
+            pixels = _font_pixels(style.size, height, motion.scale)
+            ascent, descent, ink = _line_metrics(style.font, pixels, style.text)
+            drawn.append((style, pixels, ascent, descent, ink))
+        prepared.append(drawn)
+    return prepared
+
+
+def _line_box(drawn):
+    ascent = max(item[2] for item in drawn)
+    descent = max(item[3] for item in drawn)
+    ink = sum(item[4] for item in drawn)
+    return ascent, descent, ink
+
+
 def _draw_upright(title, motion, width, height):
     """The PNG's pixels before rotation, and one full-frame image per line.
 
     Rotation stays out of these pixels. The PNG turns the composite afterwards.
-    A PSD keeps the words upright and leaves the turn on the clip.
+    A PSD keeps the words upright and leaves the turn on the clip. A line whose
+    size changes mid-way is drawn as pieces on one baseline, centered together.
     """
     if Image is None:
         raise TitleError(
             "Drawing transparent title stills needs Pillow, which the desktop app includes.")
     cx = width / 2.0 + motion.horiz * width
     cy = height / 2.0 + motion.vert * height
-    prepared = []
-    for style in title.line_styles():
-        pixels = _font_pixels(style.size, height, motion.scale)
-        font = _load_font(style.font, pixels)
-        ascent, descent = _metrics(font)
-        prepared.append((style, font, ascent, descent, _text_width(font, style.text)))
-    total = sum(ascent + descent for _style, _font, ascent, descent, _width in prepared)
+    prepared = _prepare_lines(title, motion, height)
+    boxes = [_line_box(drawn) for drawn in prepared]
+    total = sum(ascent + descent for ascent, descent, _ink in boxes)
     top = cy - total / 2.0
 
     def paint(only):
         image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         draw = ImageDraw.Draw(image)
         y = top
-        for index, (style, font, ascent, descent, text_width) in enumerate(prepared):
+        for index, drawn in enumerate(prepared):
+            ascent, descent, ink = boxes[index]
             if only is None or index == only:
                 baseline = y + ascent
-                x = cx - text_width / 2.0
-                fill = (style.color[0], style.color[1], style.color[2], 255)
-                try:
-                    draw.text((x, baseline), style.text, font=font, fill=fill, anchor="ls")
-                except TypeError:
-                    draw.text((x, y), style.text, font=font, fill=fill)
+                x = cx - ink / 2.0
+                for style, pixels, _ascent, _descent, text_width in drawn:
+                    if not style.text:
+                        continue
+                    font = _load_font(style.font, pixels)
+                    fill = (style.color[0], style.color[1], style.color[2], 255)
+                    try:
+                        draw.text((x, baseline), style.text, font=font, fill=fill, anchor="ls")
+                    except TypeError:
+                        draw.text((x, y), style.text, font=font, fill=fill)
+                    x += text_width
             y += ascent + descent
         return image
 
-    lines = [paint(index) for index, (style, _font, _ascent, _descent, _width) in enumerate(prepared)
-             if style.text]
+    lines = [paint(index) for index, drawn in enumerate(prepared)
+             if any(style.text for style, _pixels, _ascent, _descent, _ink in drawn)]
     return paint(None), lines, cx, cy
 
 
@@ -1354,59 +1646,98 @@ def _layer_name(text, used):
     return base[:250 - len(suffix)] + suffix
 
 
+def _fill_color(color):
+    red, green, blue = color
+    # Official channel order is alpha, red, green, blue.
+    return [1.0, red / 255.0, green / 255.0, blue / 255.0]
+
+
+def _apply_piece_styles(layer, drawn):
+    """Give one text layer a size, font and colour for each piece of the line.
+
+    The library keeps a trailing mark past the last character, inside the last
+    run. Styling that mark with the last piece leaves it one run. Offsets passed
+    to ``split_style_run`` are relative to the run being split.
+    """
+    for index, (style, _pixels, _ascent, _descent, _ink) in enumerate(drawn[:-1]):
+        layer.split_style_run(index, len(style.text))
+    start = 0
+    total = sum(layer.style_run_lengths() or [])
+    visible = sum(len(style.text) for style, _pixels, _ascent, _descent, _ink in drawn)
+    for style, pixels, _ascent, _descent, _ink in drawn:
+        end = start + len(style.text)
+        if end == start:
+            continue
+        if end == visible:
+            end = total
+        layer.style_range(start, end).set_font(style.font or "Helvetica").set_font_size(
+            float(pixels)).set_fill_color(_fill_color(style.color))
+        start += len(style.text)
+
+
 def _render_psd(title, motion, width, height):
     """One transparent Photoshop document, one text layer per line.
 
     The stack matches the PNG: em boxes, no extra leading, centered on the
-    Basic Motion point. The font value is the PostScript name Boris stored.
+    Basic Motion point. Each box starts where Photoshop's baseline lands on
+    the picture's baseline. The font value is the PostScript name Boris stored.
     72 dpi makes the point size the same number of pixels the PNG draws.
-    Each layer also holds a picture of its own line, and the file holds the
-    whole card, which is the picture Resolve displays.
+    A line whose size changes mid-way stays one layer, with a style run per
+    piece, so the line still centers as a whole. Each layer also holds a
+    picture of its own line, and the file holds the whole card, which is the
+    picture Resolve displays.
     """
     if psapi is None:
         raise TitleError(
             "Writing editable Photoshop titles needs the desktop app, "
             "which writes the Photoshop files.")
-    styles = title.line_styles()
     cx = width / 2.0 + motion.horiz * width
     cy = height / 2.0 + motion.vert * height
-    prepared = []
-    for style in styles:
-        pixels = _font_pixels(style.size, height, motion.scale)
-        ascent, descent, ink = _line_metrics(style.font, pixels, style.text)
-        prepared.append((style, pixels, ascent, descent, ink))
-    total = sum(ascent + descent for _style, _pixels, ascent, descent, _ink in prepared)
+    prepared = _prepare_lines(title, motion, height)
+    boxes = [_line_box(drawn) for drawn in prepared]
+    total = sum(ascent + descent for ascent, descent, _ink in boxes)
     top = cy - total / 2.0
     doc = psapi.LayeredFile_8bit(psapi.enum.ColorMode.rgb, int(width), int(height))
     doc.dpi = 72.0
     y = top
     names = {}
-    for style, pixels, ascent, descent, ink in prepared:
-        box_h = max(1.0, ascent + descent)
-        if style.text:
+    for drawn, (ascent, descent, ink) in zip(prepared, boxes):
+        visible = [item for item in drawn if item[0].text]
+        if visible:
             # A box only as wide as the ink clips the side bearings and can wrap
             # a center-justified line. A frame-wide box stays on the same center.
+            pixels = max(item[1] for item in visible)
             box_w = max(float(width), ink + 2.0 * pixels)
-            red, green, blue = style.color
+            first, first_pixels, _ascent, _descent, _ink = visible[0]
+            text = "".join(item[0].text for item in visible)
+            # The picture's baseline is one hhea ascent below the em top.
+            # Photoshop measures that same step with the typographic ascent.
+            baseline = y + ascent
+            typo = max(_typo_ascent(item[0].font, item[1]) for item in visible)
+            position_y = baseline - typo
+            box_h = max(1.0, baseline + descent - position_y)
             layer = psapi.TextLayer_8bit(
-                layer_name=_layer_name(style.text, names),
-                text=style.text,
-                font=style.font or "Helvetica",
-                font_size=float(pixels),
-                # Official channel order is alpha, red, green, blue.
-                fill_color=[1.0, red / 255.0, green / 255.0, blue / 255.0],
+                layer_name=_layer_name(text, names),
+                text=text,
+                font=first.font or "Helvetica",
+                font_size=float(first_pixels),
+                fill_color=_fill_color(first.color),
                 position_x=cx - box_w / 2.0,
-                position_y=y,
+                position_y=position_y,
                 box_width=box_w,
                 box_height=box_h,
             )
+            if len(visible) > 1:
+                _apply_piece_styles(layer, visible)
             layer.style_all().set_auto_leading(False).set_leading(box_h)
             layer.paragraph_all().set_justification(psapi.enum.Justification.Center)
             # Photoshop's layer Fill is a separate slider from the text colour.
             # A new text layer comes back at 0, which hides the words.
             layer.fill = 1.0
             doc.add_layer(layer)
-        y += box_h
+        # The next line keeps the picture's em box, which is taller than the
+        # Photoshop box on faces whose typographic ascent is the shorter one.
+        y += ascent + descent
     fd, path = tempfile.mkstemp(suffix=".psd")
     os.close(fd)
     os.remove(path)

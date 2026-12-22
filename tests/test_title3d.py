@@ -2,6 +2,7 @@
 
 import base64
 import io
+import json
 import os
 import re
 import struct
@@ -81,14 +82,16 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual([face.size for face in centered.faces], [48, 30, 36, 36])
         self.assertEqual(centered.faces[0].font, "Cochin")
         self.assertEqual(centered.faces[0].color, (235, 235, 235))
-        # Four faces for two lines: the size used is the most common one.
-        self.assertEqual([style.size for style in centered.line_styles()], [36, 36])
+        # The 48pt face styles only the line break. The lines are 36 and 30.
+        self.assertEqual([style.size for style in centered.line_styles()], [36, 30])
         words, size, color, font = centered.editable()
         self.assertEqual((words, size, font), ("CENTERED SAMPLES\nSUBTITLE", 36, "Cochin"))
 
         main = title3d.parse_title(blob("title3d_gen2.bin"))
         self.assertEqual(main.text, "SAMPLE O'TITLE\nSECOND LINE.")
-        self.assertIn("DemocraticaRegular", [face.font for face in main.faces])
+        self.assertEqual(
+            [(style.size, style.font) for style in main.line_styles()],
+            [(36, "Cochin"), (68, "DemocraticaRegular")])
 
         name = title3d.parse_title(blob("title3d_gen3.bin"))
         self.assertEqual(name.text, "OFFSET CREDIT LINE")
@@ -115,6 +118,91 @@ class DecodeTests(unittest.TestCase):
             (title3d.Face(18, (1, 1, 1), "Cochin"),
              title3d.Face(20, (1, 1, 1), "Cochin")))
         self.assertEqual([style.size for style in title.line_styles()], [20, 20, 20])
+
+
+def _pack_style(face):
+    return (
+        b"\x00\x01\x00\x0c\x00\x00"
+        + struct.pack("<H", face.font_id)
+        + b"\x00\x00"
+        + bytes([face.size])
+        + b"".join(struct.pack("<H", channel) for channel in face.color))
+
+
+def _pack_face(face):
+    name = face.font.encode("ascii")
+    return (
+        b"\x00\x04"
+        + struct.pack("<H", face.font_id)
+        + b"\x00\x00"
+        + bytes([face.size])
+        + b"".join(struct.pack("<H", channel) for channel in face.color)
+        + bytes([len(name)])
+        + name)
+
+
+def boris_blob(text, faces, runs):
+    """A Title 3D blob whose run list is the one ``runs`` describes.
+
+    ``runs`` is ``(face index, exclusive end)`` across ``text``. The last end
+    is the length of the text and is stored as a face index on its own.
+    """
+    stored = text.replace("\n", "\r").encode("utf-16-le")
+    count = len(faces)
+    header = struct.pack("<HHHHH", 0, 20 + 4 * count, 1, count, count) + b"\x01"
+    body = bytearray(b"\x00\x00\x00")
+    for index, (style, end) in enumerate(runs):
+        body += struct.pack("<H", style)
+        if not (index == len(runs) - 1 and end == len(text)):
+            body += struct.pack("<H", end)
+    return (
+        b"BGrf"
+        + len(stored).to_bytes(2, "little")
+        + stored
+        + header
+        + b"".join(_pack_style(face) for face in faces)
+        + bytes(body)
+        + b"".join(_pack_face(face) for face in faces))
+
+
+class RunTests(unittest.TestCase):
+    def test_a_size_change_survives_the_blob(self):
+        grey = (235, 235, 235)
+        faces = (
+            title3d.Face(28, grey, "Cochin", 0x3B39),
+            title3d.Face(22, grey, "Helvetica", 0x0001),
+            title3d.Face(10, (10, 20, 30), "Helvetica", 0x0001),
+        )
+        text = "WIDE\nBIG tail"
+        # 4 letters, the break, then BIG, then " tail".
+        title = title3d.parse_title(boris_blob(text, faces, ((0, 5), (1, 8), (2, 13))))
+        self.assertEqual(title.text, text)
+        self.assertEqual(
+            [[(piece.size, piece.font, piece.text) for piece in line] for line in title.styled_lines()],
+            [[(28, "Cochin", "WIDE")], [(22, "Helvetica", "BIG"), (10, "Helvetica", " tail")]])
+        self.assertEqual(title.styled_lines()[1][1].color, (10, 20, 30))
+        # Resolve has one size, and it is the largest piece that is drawn.
+        _words, size, _color, font = title.editable()
+        self.assertEqual((size, font), (28, "Cochin"))
+
+    def test_premiere_records_each_size(self):
+        grey = (235, 235, 235)
+        faces = (
+            title3d.Face(28, grey, "Cochin", 0x3B39),
+            title3d.Face(22, grey, "Helvetica", 0x0001),
+            title3d.Face(10, (10, 20, 30), "Helvetica", 0x0001),
+        )
+        data = boris_blob("WIDE\nBIG tail", faces, ((0, 5), (1, 8), (2, 13)))
+        out, _sides = title3d.rewrite(document(generator(data, shadow=False, blur=False)), "premiere", "Reel")
+        text = out.decode("utf-8")
+        values = re.findall(r"<value>([A-Za-z0-9+/=]{40,})</value>", text)
+        sheet = json.loads(base64.b64decode(values[0])[8:].decode("utf-16-le"))["mTextParam"]["mStyleSheet"]
+        # Points become pixels at 1080/360. BIG starts at 5, " tail" at 8.
+        self.assertEqual(sheet["mFontSize"]["mParamValues"], [[0.0, 84.0], [5.0, 66.0], [8.0, 30.0]])
+        self.assertEqual(sheet["mFontName"]["mParamValues"], [[0, "Cochin"], [5, "Helvetica"]])
+        self.assertEqual(
+            sheet["mFillColor"]["mParamValues"],
+            [[0.0, float((235 << 16) | (235 << 8) | 235)], [8.0, float((10 << 16) | (20 << 8) | 30)]])
 
 
 class SpliceTests(unittest.TestCase):
@@ -183,6 +271,12 @@ class SpliceTests(unittest.TestCase):
         decoded = raw[8:].decode("utf-16-le")
         self.assertIn("SAMPLE O'TITLE", decoded)
         self.assertIn("SECOND LINE.", decoded)
+        sheet = json.loads(decoded)["mTextParam"]["mStyleSheet"]
+        # 36pt and 68pt on a 1080-line frame. The second line starts at character 15.
+        self.assertEqual(sheet["mFontSize"]["mParamValues"], [[0.0, 108.0], [15.0, 204.0]])
+        self.assertEqual(
+            sheet["mFontName"]["mParamValues"],
+            [[0, "Cochin"], [15, "DemocraticaRegular"]])
 
 
 class PngTests(unittest.TestCase):
@@ -231,6 +325,28 @@ class PngTests(unittest.TestCase):
         self.assertLess(mid_x, 800)
         self.assertGreater(mid_y, 700)
 
+    def test_a_size_change_inside_a_line_is_drawn(self):
+        from PIL import Image
+        grey = (255, 255, 255)
+        title = title3d.Title(
+            "LEFT RIGHT",
+            (title3d.Face(72, grey, "Helvetica"),
+             title3d.Face(12, grey, "Helvetica")),
+            ((0, 5), (1, 10)))
+        image = Image.open(io.BytesIO(title3d._render_png(title, title3d.Motion(), 640, 360)))
+        alpha = image.split()[-1]
+        columns = []
+        for x in range(image.size[0]):
+            ink = [y for y in range(image.size[1]) if alpha.getpixel((x, y)) >= 16]
+            if ink:
+                columns.append((x, ink[-1] - ink[0]))
+        self.assertGreater(len(columns), 8)
+        quarter = max(1, len(columns) // 4)
+        left = max(height for _x, height in columns[:quarter])
+        right = max(height for _x, height in columns[-quarter:])
+        # 72pt against 12pt on a 360-line frame. The left word is the tall one.
+        self.assertGreater(left, right + 30)
+
 
 def psd_layers(data):
     """Read text layers back. Skips nothing: the caller already checked the library."""
@@ -243,11 +359,24 @@ def psd_layers(data):
         doc = psapi.LayeredFile.read(path)
         found = []
         for layer in list(doc.layers):
+            count = layer.style_run_count
             font_idx = layer.style_run_font(0)
+            fonts = []
+            sizes = []
+            fills = []
+            for index in range(count):
+                run_font = layer.style_run_font(index)
+                fonts.append(None if run_font is None else layer.font_postscript_name(run_font))
+                sizes.append(layer.style_run_font_size(index))
+                fills.append(list(layer.style_run_fill_color(index) or []))
             found.append({
                 "name": layer.name,
                 "text": layer.text,
                 "size": layer.style_run_font_size(0),
+                "sizes": sizes,
+                "fonts": fonts,
+                "fills": fills,
+                "lengths": list(layer.style_run_lengths() or []),
                 "font": None if font_idx is None else layer.font_postscript_name(font_idx),
                 "fill": list(layer.style_run_fill_color(0) or []),
                 "layer_fill": layer.fill,
@@ -441,11 +570,39 @@ class PsdTests(unittest.TestCase):
         layers = psd_layers(sides[0][1])
         lines = [style.text for style in title.line_styles() if style.text]
         self.assertEqual([layer["text"] for layer in layers], lines)
+        self.assertEqual([style.size for style in title.line_styles()], [18, 20, 20, 20])
         self.assertIn("LABEL & CO PARTNERS", layers[-1]["text"])
         self.assertEqual(len(layers[-1]["text"]), len("LABEL & CO PARTNERS"))
         for layer, style in zip(layers, title.line_styles()):
             self.assertAlmostEqual(
                 layer["size"], float(title3d._font_pixels(style.size, 1080, 100)), delta=0.01)
+
+    def test_a_size_change_inside_a_line_stays_in_the_layer(self):
+        grey = (235, 235, 235)
+        title = title3d.Title(
+            "LEFT RIGHT\nlow",
+            (title3d.Face(72, grey, "Helvetica"),
+             title3d.Face(12, (10, 20, 30), "Cochin"),
+             title3d.Face(18, grey, "Helvetica")),
+            ((0, 5), (1, 11), (2, 14)))
+        layers = psd_layers(title3d._render_psd(title, title3d.Motion(), 640, 360))
+        self.assertEqual([layer["text"] for layer in layers], ["LEFT RIGHT", "low"])
+        # The library keeps a trailing mark in the last run, so that run is one longer.
+        self.assertEqual(layers[0]["lengths"][0], 5)
+        self.assertGreaterEqual(layers[0]["lengths"][1], 5)
+        self.assertEqual(layers[0]["sizes"], [72.0, 12.0])
+        self.assertEqual(layers[0]["fonts"], ["Helvetica", "Cochin"])
+        self.assertAlmostEqual(layers[0]["fills"][1][1], 10 / 255.0, delta=0.01)
+        self.assertAlmostEqual(layers[0]["fills"][1][2], 20 / 255.0, delta=0.01)
+        self.assertAlmostEqual(layers[0]["fills"][1][3], 30 / 255.0, delta=0.01)
+        self.assertEqual(layers[1]["sizes"], [18.0])
+        self.assertAlmostEqual(layers[0]["layer_fill"], 1.0, delta=0.001)
+        import photoshopapi as psapi
+        self.assertEqual(layers[0]["just"], psapi.enum.Justification.Center)
+        # One wide box, so the two sizes still center as one line.
+        x, _y = layers[0]["pos"]
+        box_w, _box_h = layers[0]["box"]
+        self.assertAlmostEqual(x + box_w / 2.0, 320, delta=1)
 
     def test_box_sits_on_the_png_point(self):
         src = document(generator(
@@ -461,7 +618,37 @@ class PsdTests(unittest.TestCase):
         box_w, box_h = layers[0]["box"]
         # Frame center plus horiz -0.2 and vert +0.25. +Y is down.
         self.assertAlmostEqual(x + box_w / 2.0, 960 + (-0.2 * 1920), delta=1)
-        self.assertAlmostEqual(y + box_h / 2.0, 540 + (0.25 * 1080), delta=1)
+        # Photoshop puts the baseline one typographic ascent below the box.
+        # That is the same baseline the picture draws.
+        asc, desc, _ink = title3d._line_metrics(
+            layers[0]["font"], layers[0]["size"], layers[0]["text"])
+        baseline = (540 + 0.25 * 1080) + (asc - desc) / 2.0
+        self.assertAlmostEqual(
+            y + title3d._typo_ascent(layers[0]["font"], layers[0]["size"]),
+            baseline, delta=1.5)
+        self.assertGreater(box_h, 1)
+
+    def test_cochin_text_sits_on_the_picture(self):
+        if not title3d.png_available():
+            self.skipTest("Pillow is not installed")
+        if title3d.find_font("Cochin") is None:
+            self.skipTest("Cochin is not installed")
+        title = title3d.Title(
+            "HIGH\nLOW",
+            (title3d.Face(36, (235, 235, 235), "Cochin"),
+             title3d.Face(30, (235, 235, 235), "Cochin")))
+        _image, lines, _cx, _cy = title3d._draw_upright(
+            title, title3d.Motion(), 1920, 1080)
+        layers = psd_layers(title3d._render_psd(title, title3d.Motion(), 1920, 1080))
+        self.assertEqual([layer["text"] for layer in layers], ["HIGH", "LOW"])
+        for layer, line in zip(layers, lines):
+            alpha = line.split()[-1]
+            bbox = alpha.point(lambda p: 255 if p >= 16 else 0).getbbox()
+            self.assertIsNotNone(bbox)
+            typo = title3d._typo_ascent(layer["font"], layer["size"])
+            # Caps end on the baseline, and the box starts at the ink.
+            self.assertAlmostEqual(layer["pos"][1] + typo, bbox[3], delta=3)
+            self.assertLess(bbox[1] - layer["pos"][1], 12)
 
     def test_blank_line_keeps_the_gap(self):
         title = title3d.Title(
