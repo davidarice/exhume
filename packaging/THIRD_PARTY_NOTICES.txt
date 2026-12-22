@@ -7,6 +7,9 @@ bzip2, XZ, expat, mpdecimal, Tcl/Tk) ships as LICENSE.txt.
 
 All builds
   Python 3.14                      PSF License                  https://www.python.org/
+  Pillow                           HPND                         https://python-pillow.github.io/
+  PhotoshopAPI                     BSD-3-Clause                 https://github.com/EmilDohne/PhotoshopAPI
+  NumPy                            BSD-3-Clause                 https://numpy.org/
   PyInstaller bootloader            GPL-2.0 with an exception    https://pyinstaller.org/
                                     that allows bundling apps under any licence
 

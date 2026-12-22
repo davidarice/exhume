@@ -332,6 +332,37 @@ td.cell-name { white-space: normal; overflow-wrap: anywhere; min-width: 240px; m
 
 .actions { margin-top: 20px; text-align: center; }
 
+.titles {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin: 0 auto 8px;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.titles select {
+  min-width: min(100%, 420px);
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.titles select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.titles-note {
+  max-width: 460px;
+  margin: 0 auto 14px;
+  text-align: center;
+}
+
 /* Small screens: drop Resolution so the sequence name, fps and duration stay
    attached without horizontal panning. */
 @media (max-width: 640px) {

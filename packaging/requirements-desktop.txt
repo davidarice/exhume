@@ -2,6 +2,11 @@
 # `python3 run.py` uses only the standard library.
 pyinstaller==6.22.3
 pyinstaller-hooks-contrib==2026.8
+# transparent PNG titles; `python3 run.py` does not import this
+pillow==13.0.0
+# editable Photoshop titles. Pillow's PSD writer is a flat picture, so it is not used.
+# numpy is installed with this package.
+photoshopapi==0.9.1
 # the app window on macOS and Windows; the Linux build opens the browser instead
 pywebview==6.2.1; sys_platform != "linux"
 pythonnet==3.2.1; sys_platform == "win32"

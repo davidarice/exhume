@@ -178,20 +178,31 @@ def _scan_worker(path):
     return seqs
 
 
-def _convert_worker(path, parts):
+def _convert_worker(path, parts, mode):
     """Export the selected sequences (by UUID, else by name) as their own xmeml documents, parsing
-    the project once; `parts` is a list of (index, which, out_path); returns {index: byte count}."""
-    from orchestrator import xmeml_emit
+    the project once. `parts` is a list of (index, which, out_path). `mode` is how Title 3D
+    generators are written: original, premiere, resolve, png or psd. Returns
+    {index: {"bytes", "sidecars"}} where sidecars are paths relative to the XML's folder."""
+    from orchestrator import title3d, xmeml_emit
     doc = _load(path)
-    sizes = {}
+    out = {}
     for index, which, out_path in parts:
         xml = xmeml_emit.export_item(doc, which)
+        sidecars = []
+        if mode != "original":
+            xml, sidecars = title3d.rewrite(xml, mode, Path(out_path).stem)
+            for rel, data in sidecars:
+                dest = Path(out_path).parent.joinpath(*rel.split("/"))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp_side = str(dest) + ".tmp"
+                Path(tmp_side).write_bytes(data)
+                os.replace(tmp_side, dest)
         # temp file + rename so a concurrent reader never sees a partial file
         tmp = out_path + ".tmp"
         Path(tmp).write_bytes(xml)
         os.replace(tmp, out_path)
-        sizes[index] = len(xml)
-    return sizes
+        out[index] = {"bytes": len(xml), "sidecars": [rel for rel, _ in sidecars]}
+    return out
 
 
 # --- helpers -------------------------------------------------------------------
@@ -225,8 +236,10 @@ def _job_state(job):
         return {"status": "error", "error": job["error"]}
     if job["sequences"] is None:
         return {"status": "parsing"}
+    from orchestrator.title3d import png_available, psd_available
     return {"status": "ready", "filename": job["filename"], "size": job["size"],
-            "sequences": job["sequences"]}
+            "sequences": job["sequences"], "titles_png": png_available(),
+            "titles_psd": psd_available()}
 
 
 def _convert_state(conv):
@@ -235,7 +248,9 @@ def _convert_state(conv):
         fut = p["future"]
         if fut is not None and fut.done():
             try:
-                p["bytes"] = fut.result()[p["index"]]
+                result = fut.result()[p["index"]]
+                p["bytes"] = result["bytes"]
+                p["sidecars"] = result.get("sidecars") or []
             except Exception as exc:
                 traceback.print_exc()
                 conv["error"] = (f"sequence {p['index']}: "
@@ -247,7 +262,8 @@ def _convert_state(conv):
     if done < len(conv["parts"]):
         return {"status": "working", "done": done, "total": len(conv["parts"])}
     return {"status": "done",
-            "files": [{"index": p["index"], "name": p["name"], "bytes": p["bytes"]}
+            "files": [{"index": p["index"], "name": p["name"], "bytes": p["bytes"],
+                       "sidecars": len(p.get("sidecars") or [])}
                       for p in conv["parts"]]}
 
 
@@ -537,6 +553,16 @@ class Handler(BaseHTTPRequestHandler):
                            and 0 <= i < n for i in indices)):
             return self._json({"error": "bad indices"}, 400)
         indices = sorted(set(indices))
+        mode = req.get("titles") or "original"
+        from orchestrator.title3d import MODES, png_available, psd_available
+        if not isinstance(mode, str) or mode not in MODES:
+            return self._json({"error": "bad titles"}, 400)
+        if mode == "png" and not png_available():
+            return self._json({"error": "Transparent PNG titles need the desktop app, "
+                                         "which draws the stills."}, 400)
+        if mode == "psd" and not psd_available():
+            return self._json({"error": "Editable PSD titles need the desktop app, "
+                                         "which writes the Photoshop files."}, 400)
 
         conv_id = uuid.uuid4().hex
         # per-conversion subdir: repeat converts of one job never share paths
@@ -551,8 +577,8 @@ class Handler(BaseHTTPRequestHandler):
             seq = job["sequences"][i]
             work.append((i, seq.get("uuid") or seq["raw_name"], out_path))
             parts.append({"index": i, "name": fname, "path": out_path,
-                          "future": None, "bytes": None})
-        fut = _submit(_convert_worker, job["path"], work)   # one parse for all selected sequences
+                          "future": None, "bytes": None, "sidecars": []})
+        fut = _submit(_convert_worker, job["path"], work, mode)   # one parse for all selected sequences
         for p in parts:
             p["future"] = fut
         with _lock:
@@ -590,19 +616,30 @@ class Handler(BaseHTTPRequestHandler):
             part = next((p for p in parts if p["index"] == index), None)
             if part is None:
                 return self._json({"error": "unknown sequence index"}, 404)
-            return self._file(part["path"], "application/xml", part["name"])
-        if len(parts) == 1:
+            parts = [part]
+        # A single sequence with no sidecars is the XML itself. PNG and PSD files
+        # travel beside that XML, so those downloads are a zip even for one sequence.
+        if len(parts) == 1 and not parts[0].get("sidecars"):
             return self._file(parts[0]["path"], "application/xml", parts[0]["name"])
 
         with _lock:   # build the bundle once; serialize concurrent first downloads
-            zip_path = conv["zip"]
+            single = index is not None
+            holder = parts[0] if single else conv
+            zip_key = "zip"
+            zip_path = holder.get(zip_key)
             if zip_path is None:
-                stem = _sanitize_component(Path(job["filename"]).stem, "project")
-                zip_path = str(Path(job["dir"]) / conv_id / f"{stem}-xmeml.zip")
+                if single:
+                    zip_path = str(Path(parts[0]["path"]).with_suffix(".zip"))
+                else:
+                    stem = _sanitize_component(Path(job["filename"]).stem, "project")
+                    zip_path = str(Path(job["dir"]) / conv_id / f"{stem}-xmeml.zip")
                 with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
                     for p in parts:
                         zf.write(p["path"], arcname=p["name"])
-                conv["zip"] = zip_path
+                        base = Path(p["path"]).parent
+                        for rel in p.get("sidecars") or []:
+                            zf.write(base.joinpath(*rel.split("/")), arcname=rel)
+                holder[zip_key] = zip_path
         self._file(zip_path, "application/zip", Path(zip_path).name)
 
 
