@@ -30,6 +30,8 @@
     selectAll: $('select-all'),
     seqTbody: $('seq-tbody'),
     convertBtn: $('convert-btn'),
+    titles: $('titles'),
+    titlesNote: $('titles-note'),
     convertProgress: $('convert-progress'),
     convertBar: $('convert-bar'),
     convertLabel: $('convert-label'),
@@ -239,6 +241,10 @@
       project.filename + ' — ' + humanSize(project.size) + ' — ' +
       plural(project.sequences.length, 'sequence');
     renderTable(project.sequences);
+    const png = el.titles.querySelector('option[value="png"]');
+    png.disabled = project.titles_png !== true;
+    if (png.disabled && el.titles.value === 'png') el.titles.value = 'original';
+    updateTitleNote();
     show('ready');
     syncSelection();
     announce(project.filename + ' parsed. ' + plural(project.sequences.length, 'sequence') + ' found.');
@@ -322,6 +328,21 @@
     el.convertProgress.setAttribute('aria-valuenow', String(pct));
   }
 
+  const TITLE_NOTES = {
+    original: 'Title 3D stays the way Final Cut wrote it.',
+    resolve: 'Words become a text generator Resolve can edit. The 3D faces are not copied.',
+    premiere: 'Words become a Premiere graphic you can edit. The 3D faces are not copied.',
+    png: 'Each title is a full-frame still with a transparent background. The words are not editable. The stills sit in a folder next to the XML, and Resolve asks for that folder when it imports.',
+  };
+
+  function updateTitleNote() {
+    let note = TITLE_NOTES[el.titles.value] || '';
+    if (state.project && state.project.titles_png !== true) {
+      note += ' Transparent PNG titles need the desktop app, which draws the stills.';
+    }
+    el.titlesNote.textContent = note;
+  }
+
   async function startConvert() {
     const indices = [...state.selected].sort((a, b) => a - b);
     setConvertProgress(0, indices.length);
@@ -332,7 +353,7 @@
       const res = await fetch('/api/convert', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-FCP': '1' },
-        body: JSON.stringify({ job: state.jobId, indices }),
+        body: JSON.stringify({ job: state.jobId, indices, titles: el.titles.value }),
       });
       data = await readJson(res);
     } catch (err) {
@@ -368,9 +389,13 @@
   // ---------- 6. done ----------
 
   function toDone(files) {
-    el.doneSummary.textContent =
-      plural(files.length, 'XML file') + ' ready, from ' + state.filename + '.';
-    el.downloadAll.textContent = files.length === 1 ? 'Download XML' : 'Download all (.zip)';
+    const bundled = files.some((file) => file.sidecars);
+    el.doneSummary.textContent = bundled
+      ? plural(files.length, 'XML file') + ' ready, with title stills, from ' + state.filename + '.'
+      : plural(files.length, 'XML file') + ' ready, from ' + state.filename + '.';
+    el.downloadAll.textContent = files.length === 1 && !bundled
+      ? 'Download XML'
+      : files.length === 1 ? 'Download (.zip)' : 'Download all (.zip)';
     el.downloadAll.href = '/api/download/' + state.convertId;
     // `download` saves the file rather than showing it: the desktop app's window has no back
     // button. Empty means "use the name the server sends".
@@ -380,8 +405,8 @@
       const li = document.createElement('li');
       const a = document.createElement('a');
       a.href = '/api/download/' + state.convertId + '/' + file.index;
-      a.download = file.name;
-      a.textContent = file.name;
+      a.download = file.sidecars ? '' : file.name;
+      a.textContent = file.sidecars ? file.name + ' + title stills' : file.name;
       const size = document.createElement('span');
       size.className = 'file-size';
       size.textContent = humanSize(file.bytes);
@@ -453,6 +478,7 @@
   });
 
   el.convertBtn.addEventListener('click', startConvert);
+  el.titles.addEventListener('change', updateTitleNote);
   el.backBtn.addEventListener('click', () => {
     show('ready');
     syncSelection();

@@ -27,7 +27,7 @@ with open(os.path.join(ROOT, "orchestrator", "__init__.py"), encoding="utf-8") a
 # Licences ship with the app (MIT and BSD require it): ours, the notices list, Python's, and the
 # metadata folder (licence files included) of every runtime package in this environment.
 BUILD_ONLY = {"pyinstaller", "pyinstaller-hooks-contrib", "altgraph", "macholib", "packaging",
-              "setuptools", "pip", "pefile", "pywin32-ctypes", "pillow"}
+              "setuptools", "pip", "pefile", "pywin32-ctypes"}
 datas = [(os.path.join(ROOT, "webapp", "static"), os.path.join("webapp", "static")),
          (os.path.join(ROOT, "LICENSE"), "."),
          (os.path.join(SPECPATH, "THIRD_PARTY_NOTICES.txt"), ".")]
@@ -47,7 +47,9 @@ a = Analysis(
     pathex=[ROOT],
     datas=datas,
     # the converter imports some modules inside functions; list them all to be safe
-    hiddenimports=collect_submodules("orchestrator") + collect_submodules("webapp"),
+    hiddenimports=collect_submodules("orchestrator") + collect_submodules("webapp") + [
+        "PIL", "PIL.Image", "PIL.ImageDraw", "PIL.ImageFont",
+    ],
     excludes=["unittest", "pydoc", "test"],
 )
 pyz = PYZ(a.pure)

@@ -1,5 +1,9 @@
 # What's new in Exhume
 
+## Unreleased
+
+- **Title 3D can come across as ordinary titles.** On the sequence screen, leave Title 3D as Final Cut wrote it, or turn each one into editable text for Resolve, editable text for Premiere, or a transparent PNG. The PNG is a picture of the words, so they are not editable. The default is unchanged, and that export stays byte for byte what it was.
+
 ## 2.1.3 — 2026-10-19
 
 - **Sequences that use deleted master clips import into Final Cut Pro 7.** Some sequences named master clips the converted file didn't contain, and Final Cut Pro refused to import them.

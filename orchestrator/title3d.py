@@ -1,0 +1,1055 @@
+"""Turn Final Cut Pro 7 Title 3D generators into ordinary titles.
+
+Title 3D keeps its words in a Boris Graffiti blob inside ``<privatestate>``.
+The words, the font, the size and the colour come out of that blob. Where the
+words sit in the frame is the generator's Basic Motion center (a fraction of
+the frame, origin at the middle, positive vert downward), not a field in the
+blob.
+
+``rewrite`` replaces each Title 3D ``<generatoritem>`` and leaves every other
+byte of the sequence alone, so an export that does not ask for this stays
+identical to Final Cut's own XML.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import re
+from collections import Counter
+from dataclasses import dataclass
+from urllib.parse import quote
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:  # source runs do not require Pillow; the desktop app does
+    Image = ImageDraw = ImageFont = None
+
+MODES = ("original", "premiere", "resolve", "png")
+
+# Boris sizes are points on a 360-line frame. A 1080-line sequence is x3.
+_FRAME_REF = 360.0
+# Resolve 21 draws an imported FCP Text generator at this many pixels when
+# Basic Motion scale is 100, and the Size parameter does not change it.
+# Measured on Studio 21.2.1: one credit line is 555px wide at scale 100
+# and 1111px wide at scale 200, for both Size 36 and Size 60. A 60px face of
+# that line is 721px wide, and 60 * 555/721 is 46.
+_RESOLVE_TEXT_PX = 46.0
+
+
+class TitleError(RuntimeError):
+    """The requested title rewrite cannot be done."""
+
+
+@dataclass(frozen=True)
+class Face:
+    size: int
+    color: tuple  # red, green, blue, each 0-255
+    font: str
+
+
+@dataclass(frozen=True)
+class LineStyle:
+    text: str
+    size: int  # Boris points
+    font: str
+    color: tuple
+
+
+@dataclass(frozen=True)
+class Title:
+    text: str
+    faces: tuple
+
+    def lines(self):
+        return self.text.split("\n")
+
+    def line_styles(self):
+        """One style per line.
+
+        When Boris stored one face per line, use them in order. Extra faces are
+        the 3D sides of the same letters; the size used for every line is then
+        the most common one, and a tie takes the larger size.
+        """
+        lines = self.lines()
+        if not lines:
+            return []
+        if self.faces and len(self.faces) == len(lines):
+            chosen = self.faces
+        else:
+            size = _modal_size(self.faces)
+            font = _largest_font(self.faces)
+            color = self.faces[0].color if self.faces else (235, 235, 235)
+            chosen = tuple(Face(size, color, font) for _ in lines)
+        return [LineStyle(line, face.size, face.font, face.color)
+                for line, face in zip(lines, chosen)]
+
+    def editable(self):
+        """One font and one size for an editor that has a single text style.
+
+        The size is the largest line size. The font is the face Boris marked
+        as the largest, which is the title face when a card mixes fonts.
+        """
+        styles = self.line_styles()
+        size = max(style.size for style in styles)
+        return self.text, size, styles[0].color, _largest_font(self.faces)
+
+
+@dataclass(frozen=True)
+class Motion:
+    horiz: float = 0.0
+    vert: float = 0.0
+    scale: float = 100.0
+    rotation: float = 0.0
+
+
+def png_available():
+    """True when this interpreter can draw the transparent title stills."""
+    return Image is not None
+
+
+def private_decode(text):
+    """Inverse of ``xmeml_emit.private_encode`` (the ``H:`` uuencode-like form)."""
+    cleaned = "".join(text.split())
+    out = bytearray()
+    i = 0
+    nchars = len(cleaned)
+    while i < nchars:
+        n = ord(cleaned[i]) - 32
+        i += 1
+        if n <= 0 or n > 45:
+            break
+        groups = (n + 2) // 3
+        chunk = cleaned[i:i + groups * 4]
+        i += groups * 4
+        raw = bytearray()
+        for j in range(0, len(chunk) - 3, 4):
+            vals = [0 if ch == "`" else ord(ch) - 32 for ch in chunk[j:j + 4]]
+            a = ((vals[0] & 63) << 2) | ((vals[1] & 63) >> 4)
+            b = ((vals[1] & 15) << 4) | ((vals[2] & 63) >> 2)
+            c = ((vals[2] & 3) << 6) | (vals[3] & 63)
+            raw.extend((a & 255, b & 255, c & 255))
+        out.extend(raw[:n])
+    return bytes(out)
+
+
+def parse_title(blob):
+    """Read the words and the front faces out of a Boris Graffiti blob.
+
+    Returns None when the blob is not Title 3D, or when it has no words.
+    """
+    if b"BGrf" not in blob:
+        return None
+    texts = [text for _, text in _utf16_strings(blob) if _is_title_text(text)]
+    if not texts:
+        return None
+    # The card's words are one length-prefixed string. Shorter hits are scraps
+    # of the same record read on a bad alignment.
+    text = max(texts, key=len)
+    return Title(text, tuple(_faces(blob)))
+
+
+def rewrite(xml, mode, stem="sequence"):
+    """Replace Title 3D items. ``mode`` is original, premiere, resolve or png.
+
+    Returns ``(xml_bytes, sidecars)``. Sidecars are ``(relative path, bytes)``
+    and are empty except in png mode, where each still is
+    ``{stem} titles/NN.png`` beside the sequence XML.
+    """
+    if mode not in MODES:
+        raise TitleError("unknown titles mode %r" % (mode,))
+    if mode == "original" or b"<effectid>Title3D</effectid>" not in xml:
+        return xml, []
+    text = xml.decode("utf-8")
+    width, height = _sequence_size(text)
+    stem = _safe_stem(stem)
+    parts = []
+    sidecars = []
+    last = 0
+    number = 0
+    for start, end in _iter_generatoritems(text):
+        chunk = text[start:end]
+        parts.append(text[last:start])
+        if "<effectid>Title3D</effectid>" not in chunk:
+            parts.append(chunk)
+            last = end
+            continue
+        title = _title_of(chunk)
+        if title is None:
+            parts.append(chunk)
+            last = end
+            continue
+        number += 1
+        if mode == "png" and Image is None:
+            raise TitleError(
+                "Drawing transparent title stills needs Pillow, which the desktop "
+                "app includes. Editable titles do not need it.")
+        rewritten, files = _convert_item(chunk, title, mode, stem, number, width, height)
+        parts.append(rewritten)
+        sidecars.extend(files)
+        last = end
+    if number == 0:
+        return xml, []
+    parts.append(text[last:])
+    return "".join(parts).encode("utf-8"), sidecars
+
+
+# --- Boris blob ----------------------------------------------------------------
+
+def _is_title_text(text):
+    if not text or not any(c.isalpha() for c in text):
+        return False
+    return all(c == "\n" or 32 <= ord(c) < 127 for c in text)
+
+
+def _utf16_strings(data):
+    found = []
+    i = 0
+    limit = len(data)
+    while i + 4 <= limit:
+        n = int.from_bytes(data[i:i + 2], "little")
+        if 2 <= n <= 4000 and n % 2 == 0 and i + 2 + n <= limit:
+            raw = data[i + 2:i + 2 + n]
+            try:
+                text = raw.decode("utf-16-le")
+            except UnicodeDecodeError:
+                i += 1
+                continue
+            if all(c == "\r" or (c.isprintable() and ord(c) >= 32) for c in text):
+                found.append((i, text.replace("\r", "\n")))
+                i += 2 + n
+                continue
+        i += 1
+    return found
+
+
+_FONT_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9 ._-]{2,63}$")
+
+
+def _faces(data):
+    found = []
+    i = 0
+    limit = len(data)
+    while i + 16 < limit:
+        if data[i:i + 2] == b"\x00\x04":
+            size = data[i + 6]
+            red = int.from_bytes(data[i + 7:i + 9], "little")
+            green = int.from_bytes(data[i + 9:i + 11], "little")
+            blue = int.from_bytes(data[i + 11:i + 13], "little")
+            namelen = data[i + 13]
+            end = i + 14 + namelen
+            if (4 <= size <= 400 and red <= 255 and green <= 255 and blue <= 255
+                    and 3 <= namelen <= 64 and end <= limit):
+                raw = data[i + 14:end]
+                try:
+                    name = raw.decode("ascii")
+                except UnicodeDecodeError:
+                    name = ""
+                if _FONT_NAME.match(name):
+                    found.append(Face(size, (red, green, blue), name))
+                    i = end
+                    continue
+        i += 1
+    return found
+
+
+def _modal_size(faces):
+    if not faces:
+        return 36
+    counts = Counter(face.size for face in faces)
+    most = max(counts.values())
+    return max(size for size, count in counts.items() if count == most)
+
+
+def _largest_font(faces):
+    if not faces:
+        return "Helvetica"
+    return max(faces, key=lambda face: face.size).font
+
+
+def _title_of(item):
+    match = re.search(r"<!\[CDATA\[(.*?)\]\]>", item, re.S)
+    if not match:
+        return None
+    return parse_title(private_decode(match.group(1)))
+
+
+# --- XML splice ----------------------------------------------------------------
+
+def _iter_generatoritems(text):
+    token = "<generatoritem"
+    close = "</generatoritem>"
+    i = 0
+    n = len(text)
+    while True:
+        start = text.find(token, i)
+        if start < 0:
+            return
+        after = start + len(token)
+        if after < n and text[after] not in " \t\r\n>/":
+            i = after
+            continue
+        depth = 0
+        k = start
+        end = None
+        while k < n:
+            if text.startswith("<![CDATA[", k):
+                stop = text.find("]]>", k)
+                k = n if stop < 0 else stop + 3
+                continue
+            if (text.startswith(token, k)
+                    and (k + len(token) >= n or text[k + len(token)] in " \t\r\n>/")):
+                depth += 1
+                k += len(token)
+                continue
+            if text.startswith(close, k):
+                depth -= 1
+                k += len(close)
+                if depth == 0:
+                    end = k
+                    break
+                continue
+            k += 1
+        if end is None:
+            return
+        yield start, end
+        i = end
+
+
+def _sequence_size(text):
+    match = re.search(
+        r"<format>\s*<samplecharacteristics>(.*?)</samplecharacteristics>", text, re.S)
+    block = match.group(1) if match else ""
+    width = _first_int(block, "width", 1920)
+    height = _first_int(block, "height", 1080)
+    return width, height
+
+
+def _first_int(text, tag, default):
+    match = re.search(r"<%s>(-?\d+)</%s>" % (tag, tag), text)
+    return int(match.group(1)) if match else default
+
+
+def _safe_stem(stem):
+    cleaned = re.sub(r"[\\/]+", " ", stem or "").strip()
+    return cleaned or "sequence"
+
+
+def _xml_escape(text):
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _fcp_text(text):
+    """Final Cut writes a line break as a character reference, not a raw newline."""
+    return _xml_escape(text).replace("\n", "&#13;")
+
+
+def _top_level(body):
+    """Direct child elements of ``body``, as ``(tag, raw xml)``. CDATA is opaque."""
+    elements = []
+    i = 0
+    n = len(body)
+    while i < n:
+        if body.startswith("<![CDATA[", i):
+            stop = body.find("]]>", i)
+            i = n if stop < 0 else stop + 3
+            continue
+        if body[i] != "<" or body.startswith("</", i) or body.startswith("<!", i):
+            i += 1
+            continue
+        match = re.match(r"<([A-Za-z0-9]+)\b", body[i:])
+        if not match:
+            i += 1
+            continue
+        tag = match.group(1)
+        gt = body.find(">", i)
+        if gt < 0:
+            break
+        if body[gt - 1] == "/":
+            elements.append((tag, body[i:gt + 1]))
+            i = gt + 1
+            continue
+        close = "</%s>" % tag
+        depth = 1
+        p = gt + 1
+        found = False
+        while p < n and depth:
+            if body.startswith("<![CDATA[", p):
+                stop = body.find("]]>", p)
+                p = n if stop < 0 else stop + 3
+                continue
+            if body.startswith(close, p):
+                depth -= 1
+                p += len(close)
+                if depth == 0:
+                    elements.append((tag, body[i:p]))
+                    i = p
+                    found = True
+                    break
+                continue
+            opener = "<%s" % tag
+            if (body.startswith(opener, p)
+                    and (p + len(opener) >= n or body[p + len(opener)] in " \t\r\n>/")):
+                depth += 1
+                p += len(opener)
+                continue
+            p += 1
+        if not found:
+            break
+    return elements
+
+
+def _inner(item):
+    start = item.find(">") + 1
+    end = item.rfind("</generatoritem>")
+    return item[start:end]
+
+
+def _attr(item):
+    match = re.match(r"<generatoritem(\b[^>]*)>", item)
+    return match.group(1) if match else ' id="Title"'
+
+
+def _enabled(block):
+    return re.search(r"<enabled>\s*FALSE\s*</enabled>", block) is None
+
+
+def _effect_id(block):
+    match = re.search(r"<effectid>([^<]*)</effectid>", block)
+    return match.group(1).strip() if match else ""
+
+
+def _kept_filters(elements, skip_ids):
+    kept = []
+    for tag, raw in elements:
+        if tag != "filter":
+            continue
+        if not _enabled(raw):
+            continue
+        if _effect_id(raw) in skip_ids:
+            continue
+        kept.append(raw)
+    return kept
+
+
+def _motion_of(elements):
+    for tag, raw in elements:
+        if tag == "filter" and _effect_id(raw) == "basic" and _enabled(raw):
+            return _parse_motion(raw)
+    return Motion()
+
+
+def _param_value(block, pid):
+    """The ``<value>`` of one ``<parameter>``. A looser search grabs the next
+    parameter: ``</name>`` is not always followed by ``<value>``."""
+    for match in re.finditer(r"<parameter\b[^>]*>.*?</parameter>", block, re.S):
+        param = match.group(0)
+        if re.search(r"<parameterid>\s*%s\s*</parameterid>" % re.escape(pid), param):
+            val = re.search(r"<value>(.*?)</value>", param, re.S)
+            return val.group(1) if val else ""
+    return ""
+
+
+def _parse_motion(block):
+    def number(text, default):
+        match = re.search(r"-?\d+(?:\.\d+)?", text or "")
+        return float(match.group(0)) if match else default
+
+    center = _param_value(block, "center")
+    horiz = vert = 0.0
+    horiz_m = re.search(r"<horiz>(.*?)</horiz>", center)
+    vert_m = re.search(r"<vert>(.*?)</vert>", center)
+    if horiz_m:
+        horiz = number(horiz_m.group(1), 0.0)
+    if vert_m:
+        vert = number(vert_m.group(1), 0.0)
+    return Motion(horiz, vert, number(_param_value(block, "scale"), 100.0),
+                  number(_param_value(block, "rotation"), 0.0))
+
+
+def _pick(elements, tag):
+    for name, raw in elements:
+        if name == tag:
+            return raw
+    return ""
+
+
+def _convert_item(item, title, mode, stem, number, width, height):
+    elements = _top_level(_inner(item))
+    motion = _motion_of(elements)
+    if mode == "resolve":
+        return _as_text(item, title, height, motion), []
+    if mode == "premiere":
+        return _as_graphic(item, title, elements, motion, width, height, number), []
+    rel = "%s titles/%s" % (stem, _card_filename(number))
+    png = _render_png(title, motion, width, height)
+    return _as_still(item, title, elements, rel, width, height, number), [(rel, png)]
+
+
+def _font_pixels(boris_size, frame_height, scale=100.0):
+    px = boris_size * (frame_height / _FRAME_REF) * (scale / 100.0)
+    return max(1, int(round(px)))
+
+
+def _card_filename(number):
+    """``card-a.png``, ``card-b.png``, and so on.
+
+    A digit anywhere in the name makes Resolve treat the still as one frame of
+    an image sequence and look for the other frames.
+    """
+    chars = []
+    n = number
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("a") + rem))
+    return "card-" + "".join(reversed(chars)) + ".png"
+
+
+def _format_num(value):
+    return ("%.4f" % value).rstrip("0").rstrip(".")
+
+
+def _apply_resolve_scale(item, scale):
+    """Put the Boris size into Basic Motion scale.
+
+    The Size parameter is still the real pixel size, for anything that reads
+    it. Resolve's renderer does not: it draws ``_RESOLVE_TEXT_PX`` and then
+    applies this scale. A title with no Basic Motion gets one.
+    """
+    text = _format_num(scale)
+    match = re.search(r"<effectid>\s*basic\s*</effectid>", item)
+    if match is None:
+        filt = (
+            "<filter><effect><name>Basic Motion</name><effectid>basic</effectid>"
+            "<parameter><parameterid>scale</parameterid><name>Scale</name>"
+            "<value>%s</value></parameter>"
+            "<parameter><parameterid>center</parameterid><name>Center</name><value>"
+            "<horiz>0</horiz><vert>0</vert></value></parameter>"
+            "</effect></filter>" % text
+        )
+        return item.replace("</generatoritem>", filt + "</generatoritem>", 1)
+    # The scale parameter belongs to the Basic Motion filter, which runs from
+    # the effect id to the next filter or the end of the item.
+    start = match.start()
+    nxt = item.find("<filter", match.end())
+    end = nxt if nxt >= 0 else len(item)
+    block = item[start:end]
+    changed, count = re.subn(
+        r"(<parameterid>\s*scale\s*</parameterid>\s*(?:<name>.*?</name>\s*)?(?:<valuemin>.*?</valuemin>\s*)?(?:<valuemax>.*?</valuemax>\s*)?<value>)(.*?)(</value>)",
+        lambda m: m.group(1) + text + m.group(3),
+        block, count=1, flags=re.S)
+    if count != 1:
+        return item
+    return item[:start] + changed + item[end:]
+
+
+def _as_text(item, title, height, motion):
+    """FCP Text generator. Basic Motion stays, so the editor places the words.
+
+    Size is written in frame pixels. Resolve draws a fixed face and uses the
+    Basic Motion scale for the real size, so that scale is multiplied by
+    ``pixel size / _RESOLVE_TEXT_PX``. The original scale still applies on top.
+    """
+    words, size, color, font = title.editable()
+    px = _font_pixels(size, height, 100.0)
+    face_scale = motion.scale * (px / _RESOLVE_TEXT_PX)
+    red, green, blue = color
+    effect = (
+        "<effect>\n"
+        "\t\t\t\t\t\t<name>Text</name>\n"
+        "\t\t\t\t\t\t<effectid>Text</effectid>\n"
+        "\t\t\t\t\t\t<effectcategory>Text</effectcategory>\n"
+        "\t\t\t\t\t\t<effecttype>generator</effecttype>\n"
+        "\t\t\t\t\t\t<mediatype>video</mediatype>\n"
+        "\t\t\t\t\t\t<parameter>\n"
+        "\t\t\t\t\t\t\t<parameterid>str</parameterid>\n"
+        "\t\t\t\t\t\t\t<name>Text</name>\n"
+        "\t\t\t\t\t\t\t<value>%s</value>\n"
+        "\t\t\t\t\t\t</parameter>\n"
+        "\t\t\t\t\t\t<parameter>\n"
+        "\t\t\t\t\t\t\t<parameterid>font</parameterid>\n"
+        "\t\t\t\t\t\t\t<name>Font</name>\n"
+        "\t\t\t\t\t\t\t<value>%s</value>\n"
+        "\t\t\t\t\t\t</parameter>\n"
+        "\t\t\t\t\t\t<parameter>\n"
+        "\t\t\t\t\t\t\t<parameterid>style</parameterid>\n"
+        "\t\t\t\t\t\t\t<name>Style</name>\n"
+        "\t\t\t\t\t\t\t<valuemin>1</valuemin>\n"
+        "\t\t\t\t\t\t\t<valuemax>4</valuemax>\n"
+        "\t\t\t\t\t\t\t<valuelist>\n"
+        "\t\t\t\t\t\t\t\t<valueentry><name>Plain</name><value>1</value></valueentry>\n"
+        "\t\t\t\t\t\t\t\t<valueentry><name>Bold</name><value>2</value></valueentry>\n"
+        "\t\t\t\t\t\t\t\t<valueentry><name>Italic</name><value>3</value></valueentry>\n"
+        "\t\t\t\t\t\t\t\t<valueentry><name>Bold/Italic</name><value>4</value></valueentry>\n"
+        "\t\t\t\t\t\t\t</valuelist>\n"
+        "\t\t\t\t\t\t\t<value>%s</value>\n"
+        "\t\t\t\t\t\t</parameter>\n"
+        "\t\t\t\t\t\t<parameter>\n"
+        "\t\t\t\t\t\t\t<parameterid>align</parameterid>\n"
+        "\t\t\t\t\t\t\t<name>Alignment</name>\n"
+        "\t\t\t\t\t\t\t<valuemin>1</valuemin>\n"
+        "\t\t\t\t\t\t\t<valuemax>3</valuemax>\n"
+        "\t\t\t\t\t\t\t<valuelist>\n"
+        "\t\t\t\t\t\t\t\t<valueentry><name>Left</name><value>1</value></valueentry>\n"
+        "\t\t\t\t\t\t\t\t<valueentry><name>Center</name><value>2</value></valueentry>\n"
+        "\t\t\t\t\t\t\t\t<valueentry><name>Right</name><value>3</value></valueentry>\n"
+        "\t\t\t\t\t\t\t</valuelist>\n"
+        "\t\t\t\t\t\t\t<value>2</value>\n"
+        "\t\t\t\t\t\t</parameter>\n"
+        "\t\t\t\t\t\t<parameter>\n"
+        "\t\t\t\t\t\t\t<parameterid>size</parameterid>\n"
+        "\t\t\t\t\t\t\t<name>Size</name>\n"
+        "\t\t\t\t\t\t\t<valuemin>0</valuemin>\n"
+        "\t\t\t\t\t\t\t<valuemax>10000</valuemax>\n"
+        "\t\t\t\t\t\t\t<value>%d</value>\n"
+        "\t\t\t\t\t\t</parameter>\n"
+        "\t\t\t\t\t\t<parameter>\n"
+        "\t\t\t\t\t\t\t<parameterid>track</parameterid>\n"
+        "\t\t\t\t\t\t\t<name>Tracking</name>\n"
+        "\t\t\t\t\t\t\t<valuemin>-200</valuemin>\n"
+        "\t\t\t\t\t\t\t<valuemax>200</valuemax>\n"
+        "\t\t\t\t\t\t\t<value>0</value>\n"
+        "\t\t\t\t\t\t</parameter>\n"
+        "\t\t\t\t\t\t<parameter>\n"
+        "\t\t\t\t\t\t\t<parameterid>lead</parameterid>\n"
+        "\t\t\t\t\t\t\t<name>Leading</name>\n"
+        "\t\t\t\t\t\t\t<valuemin>-200</valuemin>\n"
+        "\t\t\t\t\t\t\t<valuemax>200</valuemax>\n"
+        "\t\t\t\t\t\t\t<value>0</value>\n"
+        "\t\t\t\t\t\t</parameter>\n"
+        "\t\t\t\t\t\t<parameter>\n"
+        "\t\t\t\t\t\t\t<parameterid>aspect</parameterid>\n"
+        "\t\t\t\t\t\t\t<name>Aspect</name>\n"
+        "\t\t\t\t\t\t\t<value>1</value>\n"
+        "\t\t\t\t\t\t</parameter>\n"
+        "\t\t\t\t\t\t<parameter>\n"
+        "\t\t\t\t\t\t\t<parameterid>autokern</parameterid>\n"
+        "\t\t\t\t\t\t\t<name>Auto Kerning</name>\n"
+        "\t\t\t\t\t\t\t<value>TRUE</value>\n"
+        "\t\t\t\t\t\t</parameter>\n"
+        "\t\t\t\t\t\t<parameter>\n"
+        "\t\t\t\t\t\t\t<parameterid>origin</parameterid>\n"
+        "\t\t\t\t\t\t\t<name>Origin</name>\n"
+        "\t\t\t\t\t\t\t<value>\n"
+        "\t\t\t\t\t\t\t\t<horiz>0</horiz>\n"
+        "\t\t\t\t\t\t\t\t<vert>0</vert>\n"
+        "\t\t\t\t\t\t\t</value>\n"
+        "\t\t\t\t\t\t</parameter>\n"
+        "\t\t\t\t\t\t<parameter>\n"
+        "\t\t\t\t\t\t\t<parameterid>fontcolor</parameterid>\n"
+        "\t\t\t\t\t\t\t<name>Font Color</name>\n"
+        "\t\t\t\t\t\t\t<value>\n"
+        "\t\t\t\t\t\t\t\t<alpha>255</alpha>\n"
+        "\t\t\t\t\t\t\t\t<red>%d</red>\n"
+        "\t\t\t\t\t\t\t\t<green>%d</green>\n"
+        "\t\t\t\t\t\t\t\t<blue>%d</blue>\n"
+        "\t\t\t\t\t\t\t</value>\n"
+        "\t\t\t\t\t\t</parameter>\n"
+        "\t\t\t\t\t</effect>" % (
+            _fcp_text(words), _xml_escape(font), _style_value(font), px, red, green, blue)
+    )
+    # The first <effect> is the generator. Filters come after it and stay.
+    replaced = _replace_first_effect(item, effect)
+    replaced = _drop_disabled_filters(replaced)
+    replaced = re.sub(r"<alphatype>[^<]*</alphatype>", "<alphatype>black</alphatype>",
+                      replaced, count=1)
+    label = title.lines()[0]
+    replaced = re.sub(
+        r"(<generatoritem\b[^>]*>\s*<name>)(.*?)(</name>)",
+        lambda m: m.group(1) + _xml_escape(label) + m.group(3),
+        replaced, count=1, flags=re.S)
+    return _apply_resolve_scale(replaced, face_scale)
+
+
+def _style_value(font):
+    name = font.lower()
+    bold = "bold" in name
+    italic = "italic" in name or "oblique" in name
+    if bold and italic:
+        return 4
+    if italic:
+        return 3
+    if bold:
+        return 2
+    return 1
+
+
+def _replace_first_effect(item, effect):
+    """Swap the generator ``<effect>`` and leave later filter effects alone."""
+    elements_at = []
+    # Find the first top-level effect by scanning the inner XML, then splice
+    # that span. Top-level offsets are relative to the inner string.
+    open_end = item.find(">") + 1
+    close_at = item.rfind("</generatoritem>")
+    inner = item[open_end:close_at]
+    offset = 0
+    for tag, raw in _top_level(inner):
+        at = inner.find(raw, offset)
+        if tag == "effect":
+            start = open_end + at
+            end = start + len(raw)
+            return item[:start] + effect + item[end:]
+        offset = at + len(raw)
+    return item
+
+
+def _drop_disabled_filters(item):
+    open_end = item.find(">") + 1
+    close_at = item.rfind("</generatoritem>")
+    inner = item[open_end:close_at]
+    pieces = []
+    offset = 0
+    for tag, raw in _top_level(inner):
+        at = inner.find(raw, offset)
+        pieces.append(inner[offset:at])
+        if tag == "filter" and not _enabled(raw):
+            pass
+        else:
+            pieces.append(raw)
+        offset = at + len(raw)
+    pieces.append(inner[offset:])
+    return item[:open_end] + "".join(pieces) + item[close_at:]
+
+
+def _timing_lines(elements):
+    """Duration, rate and the edit points, in Final Cut's order, copied raw."""
+    order = ("duration", "rate", "in", "out", "start", "end", "enabled", "anamorphic")
+    lines = []
+    for tag in order:
+        raw = _pick(elements, tag)
+        if raw:
+            lines.append("\t" + raw)
+    return lines
+
+
+def _meta_lines(elements):
+    lines = []
+    for tag in ("logginginfo", "labels", "comments"):
+        raw = _pick(elements, tag)
+        if raw:
+            lines.append("\t" + raw)
+    return lines
+
+
+def _tail_lines(elements, filters):
+    lines = []
+    for raw in filters:
+        lines.append("\t" + raw)
+    for tag in ("sourcetrack", "itemhistory"):
+        raw = _pick(elements, tag)
+        if raw:
+            lines.append("\t" + raw)
+    return lines
+
+
+def _as_graphic(item, title, elements, motion, width, height, number):
+    """Premiere's GraphicAndType record. Position is Premiere's 0-1 frame."""
+    words, size, color, font = title.editable()
+    px = _font_pixels(size, height, motion.scale)
+    # Premiere's origin is the top-left. Final Cut's center is the middle.
+    pos_x = 0.5 + motion.horiz
+    pos_y = 0.5 + motion.vert
+    value = _graphic_value(words, font, px, color)
+    label = _xml_escape(title.lines()[0])
+    file_id = "exhume-title-%02d" % number
+    duration = _pick(elements, "duration") or "<duration>1</duration>"
+    rate = _pick(elements, "rate") or "<rate><timebase>24</timebase><ntsc>TRUE</ntsc></rate>"
+    lines = ["<clipitem%s>" % _attr(item), "\t<name>%s</name>" % label]
+    lines.extend(_timing_lines(elements))
+    lines.append("\t<alphatype>none</alphatype>")
+    lines.extend(_meta_lines(elements))
+    lines.append("\t<file id=\"%s\">" % file_id)
+    lines.append("\t\t<name>Graphic</name>")
+    lines.append("\t\t<mediaSource>GraphicAndType</mediaSource>")
+    lines.append("\t\t" + rate)
+    lines.append("\t\t" + duration)
+    lines.append("\t\t<media><video><samplecharacteristics>")
+    lines.append("\t\t\t<width>%d</width>" % width)
+    lines.append("\t\t\t<height>%d</height>" % height)
+    lines.append("\t\t\t<anamorphic>FALSE</anamorphic>")
+    lines.append("\t\t\t<pixelaspectratio>square</pixelaspectratio>")
+    lines.append("\t\t\t<fielddominance>none</fielddominance>")
+    lines.append("\t\t</samplecharacteristics></video></media>")
+    lines.append("\t</file>")
+    lines.append("\t<filter><effect>")
+    lines.append("\t\t<name>%s</name>" % label)
+    lines.append("\t\t<effectid>GraphicAndType</effectid>")
+    lines.append("\t\t<effectcategory>graphic</effectcategory>")
+    lines.append("\t\t<effecttype>filter</effecttype>")
+    lines.append("\t\t<mediatype>video</mediatype>")
+    lines.append("\t\t<pproBypass>false</pproBypass>")
+    lines.append("\t\t<parameter authoringApp=\"PremierePro\">")
+    lines.append("\t\t\t<parameterid>1</parameterid>")
+    lines.append("\t\t\t<name>Source Text</name>")
+    lines.append("\t\t\t<value>%s</value>" % value)
+    lines.append("\t\t</parameter>")
+    lines.append("\t\t<parameter authoringApp=\"PremierePro\">")
+    lines.append("\t\t\t<parameterid>3</parameterid>")
+    lines.append("\t\t\t<name>Position</name>")
+    lines.append("\t\t\t<IsTimeVarying>false</IsTimeVarying>")
+    lines.append("\t\t\t<value>0,%s:%s,0,0,0,0,0,0,0,0,0,0,0,0</value>"
+                 % (_num(pos_x), _num(pos_y)))
+    lines.append("\t\t</parameter>")
+    lines.append("\t</effect></filter>")
+    # Basic Motion would place the words a second time. Other enabled filters
+    # (an enabled drop shadow, crop, opacity) still apply to the graphic.
+    lines.extend(_tail_lines(elements, _kept_filters(elements, {"basic"})))
+    lines.append("</clipitem>")
+    return "\n".join(lines)
+
+
+def _num(value):
+    text = ("%.8f" % value).rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _graphic_value(words, font, pixels, color):
+    """Base64 source text in the form Premiere's 2018-era graphics import reads.
+
+    A short binary prefix, then UTF-16LE JSON. Newer Premiere builds use a
+    different binary document; this is the form published importers still write.
+    """
+    red, green, blue = color
+    fill = (red << 16) | (green << 8) | blue
+    data = {
+        "mTextParam": {
+            "mAlignment": 2.0,
+            "mBackFillColor": 0.0,
+            "mBackFillOpacity": 0.0,
+            "mBackFillSize": 0.0,
+            "mBackFillVisible": False,
+            "mDefaultRun": [],
+            "mHeight": 0.0,
+            "mHindiDigits": False,
+            "mIndic": False,
+            "mIsMask": False,
+            "mIsMaskInverted": False,
+            "mIsVerticalText": False,
+            "mLeading": 0.0,
+            "mLigatures": False,
+            "mLineCapType": 0.0,
+            "mLineJoinType": 0.0,
+            "mMiterLimit": 0.0,
+            "mNumStrokes": 0.0,
+            "mRTL": False,
+            "mShadowVisible": False,
+            "mStyleSheet": {
+                "mBaselineShift": {"mParamValues": [[0.0, 0.0]]},
+                "mCapsOption": {"mParamValues": [[0.0, 0.0]]},
+                "mFauxBold": {"mParamValues": [[0, False]]},
+                "mFauxItalic": {"mParamValues": [[0, False]]},
+                "mFillColor": {"mParamValues": [[0.0, float(fill)]]},
+                "mFillOverStroke": {"mParamValues": [[0, True]]},
+                "mFillVisible": {"mParamValues": [[0, True]]},
+                "mFontName": {"mParamValues": [[0, font]]},
+                "mFontSize": {"mParamValues": [[0.0, float(pixels)]]},
+                "mKerning": {"mParamValues": [[0.0, 0.0]]},
+                "mStrokeVisible": {"mParamValues": [[0, False]]},
+                "mStrokeWidth": {"mParamValues": [[0.0, 0.0]]},
+                "mText": words.replace("\n", "\r"),
+                "mTracking": {"mParamValues": [[0.0, 0.0]]},
+            },
+            "mTabWidth": 400.0,
+            "mVerticalAlignment": 0.0,
+            "mWidth": 0.0,
+        },
+        "mUseLegacyTextBox": False,
+        "mVersion": 1.0,
+    }
+    raw = json.dumps(data, ensure_ascii=False).encode("utf-16-le")
+    return base64.b64encode(b"\x0f\x0f\x00\x00\x00\x00\x00\x00" + raw).decode("ascii")
+
+
+def _as_still(item, title, elements, rel, width, height, number):
+    """A full-frame straight-alpha still. Basic Motion is baked into the pixels."""
+    label = _xml_escape(title.lines()[0])
+    file_id = "exhume-title-%02d" % number
+    filename = "%02d.png" % number
+    duration = _pick(elements, "duration") or "<duration>1</duration>"
+    rate = _pick(elements, "rate") or "<rate><timebase>24</timebase><ntsc>TRUE</ntsc></rate>"
+    # file://localhost/<relative> is an absolute path at the disk root, so the
+    # stills never link. file://./ is relative to the XML they travel beside.
+    url = "file://./" + "/".join(quote(part, safe="") for part in rel.split("/"))
+    lines = ["<clipitem%s>" % _attr(item), "\t<name>%s</name>" % label]
+    lines.extend(_timing_lines(elements))
+    lines.append("\t<alphatype>straight</alphatype>")
+    lines.extend(_meta_lines(elements))
+    lines.append("\t<file id=\"%s\">" % file_id)
+    lines.append("\t\t<name>%s</name>" % filename)
+    lines.append("\t\t<pathurl>%s</pathurl>" % url)
+    lines.append("\t\t" + rate)
+    lines.append("\t\t" + duration)
+    lines.append("\t\t<media><video><samplecharacteristics>")
+    lines.append("\t\t\t<width>%d</width>" % width)
+    lines.append("\t\t\t<height>%d</height>" % height)
+    lines.append("\t\t\t<anamorphic>FALSE</anamorphic>")
+    lines.append("\t\t\t<pixelaspectratio>square</pixelaspectratio>")
+    lines.append("\t\t\t<fielddominance>none</fielddominance>")
+    lines.append("\t\t\t<alpha>straight</alpha>")
+    lines.append("\t\t</samplecharacteristics></video></media>")
+    lines.append("\t</file>")
+    lines.extend(_tail_lines(elements, _kept_filters(elements, {"basic"})))
+    lines.append("</clipitem>")
+    return "\n".join(lines)
+
+
+# --- stills --------------------------------------------------------------------
+
+_FONT_INDEX = None
+_FONT_HITS = {}
+
+
+def _font_dirs():
+    windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
+    dirs = [
+        "/System/Library/Fonts",
+        "/Library/Fonts",
+        os.path.expanduser("~/Library/Fonts"),
+        "/usr/share/fonts",
+        "/usr/local/share/fonts",
+        os.path.expanduser("~/.local/share/fonts"),
+    ]
+    if windir:
+        dirs.append(os.path.join(windir, "Fonts"))
+    return dirs
+
+
+def _norm_font(name):
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def _font_index():
+    global _FONT_INDEX
+    if _FONT_INDEX is None:
+        found = []
+        for root in _font_dirs():
+            if not os.path.isdir(root):
+                continue
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for filename in filenames:
+                    if os.path.splitext(filename)[1].lower() in {".ttf", ".otf", ".ttc", ".otc"}:
+                        found.append(os.path.join(dirpath, filename))
+        _FONT_INDEX = found
+    return _FONT_INDEX
+
+
+def find_font(name):
+    """``(path, face index)`` for a Boris face name, or None.
+
+    ``DemocraticaRegular`` matches ``Democratica Regular.otf``. A TrueType
+    collection uses face 0 unless the name asks for bold or italic.
+    """
+    if name in _FONT_HITS:
+        return _FONT_HITS[name]
+    want = _norm_font(name)
+    want_bold = "bold" in want
+    want_italic = "italic" in want or "oblique" in want
+    best = None
+    best_key = None
+    for path in _font_index():
+        stem = _norm_font(os.path.splitext(os.path.basename(path))[0])
+        if not (want == stem or want in stem or stem in want):
+            continue
+        if want == stem:
+            rank = 0
+        elif stem.startswith(want) or want.startswith(stem):
+            rank = 1
+        else:
+            rank = 2
+        bold = "bold" in stem
+        italic = "italic" in stem or "oblique" in stem
+        style = (bold != want_bold) + (italic != want_italic)
+        key = (rank, style, len(stem))
+        if best_key is None or key < best_key:
+            best_key = key
+            best = path
+    if best is None:
+        _FONT_HITS[name] = None
+        return None
+    index = 0
+    if best.lower().endswith((".ttc", ".otc")):
+        if want_bold and want_italic:
+            index = 3
+        elif want_italic:
+            index = 2
+        elif want_bold:
+            index = 1
+    found = (best, index)
+    _FONT_HITS[name] = found
+    return found
+
+
+def _load_font(name, pixels):
+    found = find_font(name)
+    if found is None:
+        for fallback in ("Helvetica", "Arial", "Times New Roman", "DejaVu Sans", "Liberation Sans"):
+            found = find_font(fallback)
+            if found:
+                break
+    if found is not None:
+        path, index = found
+        try:
+            return ImageFont.truetype(path, pixels, index=index)
+        except Exception:
+            try:
+                return ImageFont.truetype(path, pixels)
+            except Exception:
+                pass
+    try:
+        return ImageFont.load_default(size=pixels)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _metrics(font):
+    if hasattr(font, "getmetrics"):
+        ascent, descent = font.getmetrics()
+        return float(ascent), float(descent)
+    box = font.getbbox("Hg")
+    return float(box[3] - box[1]), 0.0
+
+
+def _text_width(font, text):
+    if not text:
+        return 0.0
+    if hasattr(font, "getlength"):
+        return float(font.getlength(text))
+    box = font.getbbox(text)
+    return float(box[2] - box[0])
+
+
+def _render_png(title, motion, width, height):
+    if Image is None:
+        raise TitleError(
+            "Drawing transparent title stills needs Pillow, which the desktop app includes.")
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    styles = title.line_styles()
+    cx = width / 2.0 + motion.horiz * width
+    cy = height / 2.0 + motion.vert * height
+    prepared = []
+    for style in styles:
+        pixels = _font_pixels(style.size, height, motion.scale)
+        font = _load_font(style.font, pixels)
+        ascent, descent = _metrics(font)
+        prepared.append((style, font, ascent, descent, _text_width(font, style.text)))
+    total = sum(ascent + descent for _style, _font, ascent, descent, _width in prepared)
+    top = cy - total / 2.0
+    draw = ImageDraw.Draw(image)
+    y = top
+    for style, font, ascent, descent, text_width in prepared:
+        baseline = y + ascent
+        x = cx - text_width / 2.0
+        fill = (style.color[0], style.color[1], style.color[2], 255)
+        try:
+            draw.text((x, baseline), style.text, font=font, fill=fill, anchor="ls")
+        except TypeError:
+            draw.text((x, y), style.text, font=font, fill=fill)
+        y += ascent + descent
+    if abs(motion.rotation) > 0.01:
+        resample = getattr(getattr(Image, "Resampling", Image), "BICUBIC")
+        image = image.rotate(-motion.rotation, resample=resample, center=(cx, cy))
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    return buf.getvalue()

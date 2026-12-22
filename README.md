@@ -140,6 +140,9 @@ Your browser opens automatically. Press **Ctrl+C** in the Terminal window to sto
 - **Complex or third‑party plugin effects may not** carry over — that's a limitation of
   moving between different editing systems, and you'd typically re‑apply those in your
   new app anyway. The important thing — the edit itself — is preserved.
+- **Title 3D** can be left as Final Cut wrote it, or rewritten as editable text for
+  Resolve or Premiere, or as a transparent PNG of the words. The PNG is a picture, so
+  the words are not editable. The default leaves Title 3D unchanged.
 - **PowerPC‑era projects** (from very old Final Cut versions) are supported; they're
   converted automatically.
 
