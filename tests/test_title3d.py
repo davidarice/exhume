@@ -1,8 +1,11 @@
-"""Title 3D: decode the Boris blob, splice it out, and draw a still."""
+"""Title 3D: decode the Boris blob, splice it out, and draw a still or a PSD."""
 
 import base64
 import io
+import os
 import re
+import struct
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -16,19 +19,19 @@ def blob(name):
     return (FIX / name).read_bytes()
 
 
-def generator(data, center=None, shadow=True, blur=True):
+def generator(data, center=None, shadow=True, blur=True, rotation=None):
     filters = []
-    if center is not None:
-        horiz, vert = center
+    if center is not None or rotation is not None:
+        horiz, vert = center if center is not None else ("0", "0")
         filters.append(
             "<filter><effect><name>Basic Motion</name><effectid>basic</effectid>"
             "<parameter><parameterid>scale</parameterid><name>Scale</name>"
             "<valuemin>0</valuemin><valuemax>1000</valuemax><value>100</value></parameter>"
             "<parameter><parameterid>rotation</parameterid><name>Rotation</name>"
-            "<value>0</value></parameter>"
+            "<value>%s</value></parameter>"
             "<parameter><parameterid>center</parameterid><name>Center</name><value>"
             "<horiz>%s</horiz><vert>%s</vert></value></parameter>"
-            "</effect></filter>" % (horiz, vert))
+            "</effect></filter>" % ("0" if rotation is None else rotation, horiz, vert))
     if shadow:
         filters.append(
             "<filter><enabled>TRUE</enabled><effect><name>Drop Shadow</name>"
@@ -131,7 +134,10 @@ class SpliceTests(unittest.TestCase):
         self.assertEqual(sides, [])
 
     def test_bytes_outside_the_generator_stay(self):
-        for mode in ("resolve", "premiere", "png"):
+        modes = ["resolve", "premiere", "png"]
+        if title3d.psd_available():
+            modes.append("psd")
+        for mode in modes:
             out, _sides = title3d.rewrite(self.src, mode, "05 - Sony")
             text = out.decode("utf-8")
             self.assertIn("BEFORE", text)
@@ -193,6 +199,7 @@ class PngTests(unittest.TestCase):
         out_o, sides_o = title3d.rewrite(offset, "png", "05 - Sony")
         self.assertEqual(len(sides_c), 1)
         self.assertEqual(sides_c[0][0], "05 - Sony titles/card-a.png")
+        self.assertIn("<name>01.png</name>", out_c.decode("utf-8"))
         self.assertIn("file://./05%20-%20Sony%20titles/card-a.png", out_c.decode("utf-8"))
         self.assertNotIn("<effectid>basic</effectid>", out_o.decode("utf-8"))
         self.assertIn("<start>-1</start>", out_o.decode("utf-8"))
@@ -223,6 +230,300 @@ class PngTests(unittest.TestCase):
         # center -0.2, +0.25 is left and down from the middle of the frame.
         self.assertLess(mid_x, 800)
         self.assertGreater(mid_y, 700)
+
+
+def psd_layers(data):
+    """Read text layers back. Skips nothing: the caller already checked the library."""
+    import photoshopapi as psapi
+    fd, path = tempfile.mkstemp(suffix=".psd")
+    os.close(fd)
+    with open(path, "wb") as fh:
+        fh.write(data)
+    try:
+        doc = psapi.LayeredFile.read(path)
+        found = []
+        for layer in list(doc.layers):
+            font_idx = layer.style_run_font(0)
+            found.append({
+                "name": layer.name,
+                "text": layer.text,
+                "size": layer.style_run_font_size(0),
+                "font": None if font_idx is None else layer.font_postscript_name(font_idx),
+                "fill": list(layer.style_run_fill_color(0) or []),
+                "layer_fill": layer.fill,
+                "just": layer.paragraph_run_justification(0),
+                "pos": tuple(layer.position()),
+                "box": (layer.box_width(), layer.box_height()),
+            })
+        del doc
+        return found
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _unpack_row(data, width):
+    out = bytearray()
+    index = 0
+    while len(out) < width:
+        if index >= len(data):
+            raise AssertionError("packed row ended early")
+        control = data[index]
+        index += 1
+        if control >= 128:
+            control -= 256
+        if control >= 0:
+            out += data[index:index + control + 1]
+            index += control + 1
+        elif control != -128:
+            out += bytes([data[index]]) * (1 - control)
+            index += 1
+    if len(out) != width:
+        raise AssertionError("packed row has %d bytes" % len(out))
+    return bytes(out), index
+
+
+def _decode_plane(blob, width, height):
+    compression = struct.unpack_from(">H", blob, 0)[0]
+    if compression == 0:
+        return blob[2:2 + width * height], 2 + width * height
+    if compression != 1:
+        raise AssertionError("compression %s" % compression)
+    counts = struct.unpack_from(">%dH" % height, blob, 2)
+    offset = 2 + 2 * height
+    rows = []
+    for count in counts:
+        row, used = _unpack_row(blob[offset:offset + count], width)
+        if used != count:
+            raise AssertionError("row used %d of %d" % (used, count))
+        rows.append(row)
+        offset += count
+    return b"".join(rows), offset
+
+
+def _decode_psd(data):
+    """Merged R, G, B, A and each layer's planes, in file order.
+
+    The Photoshop library reads the words and does not return these pixels.
+    """
+    channels, height, width = struct.unpack_from(">HII", data, 12)[:3]
+    offset = 26
+    offset += 4 + struct.unpack_from(">I", data, offset)[0]
+    offset += 4 + struct.unpack_from(">I", data, offset)[0]
+    section_len = struct.unpack_from(">I", data, offset)[0]
+    offset += 4
+    section_end = offset + section_len
+    info_len = struct.unpack_from(">I", data, offset)[0]
+    offset += 4
+    layers = []
+    if info_len >= 2:
+        count = abs(struct.unpack_from(">h", data, offset)[0])
+        offset += 2
+        records = []
+        for _index in range(count):
+            top, left, bottom, right, nch = struct.unpack_from(">iiiiH", data, offset)
+            chan_at = offset + 18
+            chans = []
+            for chan in range(nch):
+                cid, clen = struct.unpack_from(">hI", data, chan_at + 6 * chan)
+                chans.append((cid, clen))
+            extra = struct.unpack_from(">I", data, chan_at + 6 * nch + 12)[0]
+            record_end = chan_at + 6 * nch + 16 + extra
+            records.append({
+                "bounds": (top, left, bottom, right),
+                "channels": chans,
+                "width": right - left,
+                "height": bottom - top,
+            })
+            offset = record_end
+        for record in records:
+            planes = []
+            for _cid, clen in record["channels"]:
+                plane, used = _decode_plane(
+                    data[offset:offset + clen], record["width"], record["height"])
+                if used != clen:
+                    raise AssertionError("channel used %d of %d" % (used, clen))
+                planes.append(plane)
+                offset += clen
+            record["planes"] = planes
+            layers.append(record)
+    compression = struct.unpack_from(">H", data, section_end)[0]
+    if compression != 1:
+        raise AssertionError("merged compression %s" % compression)
+    counts = struct.unpack_from(">%dH" % (channels * height), data, section_end + 2)
+    cursor = section_end + 2 + 2 * channels * height
+    merged = []
+    for channel in range(channels):
+        rows = []
+        for y in range(height):
+            count = counts[channel * height + y]
+            row, used = _unpack_row(data[cursor:cursor + count], width)
+            if used != count:
+                raise AssertionError("merged row used %d of %d" % (used, count))
+            rows.append(row)
+            cursor += count
+        merged.append(b"".join(rows))
+    if cursor != len(data):
+        raise AssertionError("merged ended at %d of %d" % (cursor, len(data)))
+    return {"channels": channels, "size": (width, height), "layers": layers, "merged": merged}
+
+
+def _ink_counts(red, green, blue, alpha):
+    """Opaque pixels that are clearly red or clearly blue."""
+    reds = blues = 0
+    for index, cover in enumerate(alpha):
+        if cover <= 200:
+            continue
+        if red[index] > 180 and blue[index] < 30 and green[index] < 30:
+            reds += 1
+        elif blue[index] > 180 and red[index] < 30 and green[index] < 30:
+            blues += 1
+    return reds, blues
+
+
+def _layer_ink(layer):
+    """A layer stores alpha, then red, green and blue."""
+    alpha, red, green, blue = layer["planes"]
+    return _ink_counts(red, green, blue, alpha)
+
+
+class PsdTests(unittest.TestCase):
+    def setUp(self):
+        if not title3d.psd_available():
+            self.skipTest("photoshopapi is not installed")
+
+    def test_apostrophe_and_sidecar(self):
+        src = document(generator(
+            blob("title3d_gen2.bin"), center=("0", "0"), shadow=False, blur=False))
+        out, sides = title3d.rewrite(src, "psd", "05 - Sony")
+        text = out.decode("utf-8")
+        self.assertEqual(len(sides), 1)
+        self.assertEqual(sides[0][0], "05 - Sony titles/card-a.psd")
+        self.assertTrue(sides[0][1].startswith(b"8BPS"))
+        self.assertIn("file://./05%20-%20Sony%20titles/card-a.psd", text)
+        self.assertIn("<name>card-a.psd</name>", text)
+        self.assertNotRegex(text, r"<name>\d+\.psd</name>")
+        self.assertIn("<start>-1</start>", text)
+        self.assertIn("<in>1410</in>", text)
+        self.assertNotIn("Title3D", text)
+        self.assertNotIn("<effectid>basic</effectid>", text)
+        self.assertIn("BEFORE", text)
+        self.assertIn("AFTER", text)
+        title = title3d.parse_title(blob("title3d_gen2.bin"))
+        layers = psd_layers(sides[0][1])
+        styles = [style for style in title.line_styles() if style.text]
+        self.assertEqual([layer["text"] for layer in layers], [style.text for style in styles])
+        self.assertEqual(layers[0]["text"], "SAMPLE O'TITLE")
+        self.assertIn("'", layers[0]["text"])
+        import photoshopapi as psapi
+        for layer, style in zip(layers, styles):
+            self.assertEqual(layer["name"], style.text)
+            self.assertEqual(layer["font"], style.font)
+            self.assertAlmostEqual(
+                layer["size"], float(title3d._font_pixels(style.size, 1080, 100)), delta=0.01)
+            self.assertEqual(layer["just"], psapi.enum.Justification.Center)
+            self.assertGreaterEqual(len(layer["fill"]), 4)
+            self.assertAlmostEqual(layer["fill"][0], 1.0, delta=0.01)
+            self.assertAlmostEqual(layer["fill"][1], style.color[0] / 255.0, delta=0.01)
+            self.assertAlmostEqual(layer["fill"][2], style.color[1] / 255.0, delta=0.01)
+            self.assertAlmostEqual(layer["fill"][3], style.color[2] / 255.0, delta=0.01)
+            self.assertAlmostEqual(layer["layer_fill"], 1.0, delta=0.001)
+
+    def test_ampersand_one_layer_per_line(self):
+        src = document(generator(blob("title3d_gen10.bin"), center=("0", "0"), shadow=True, blur=True))
+        out, sides = title3d.rewrite(src, "psd", "Reel")
+        text = out.decode("utf-8")
+        self.assertIn("dropshadow", text)
+        self.assertNotIn("motionblur", text)
+        title = title3d.parse_title(blob("title3d_gen10.bin"))
+        layers = psd_layers(sides[0][1])
+        lines = [style.text for style in title.line_styles() if style.text]
+        self.assertEqual([layer["text"] for layer in layers], lines)
+        self.assertIn("LABEL & CO PARTNERS", layers[-1]["text"])
+        self.assertEqual(len(layers[-1]["text"]), len("LABEL & CO PARTNERS"))
+        for layer, style in zip(layers, title.line_styles()):
+            self.assertAlmostEqual(
+                layer["size"], float(title3d._font_pixels(style.size, 1080, 100)), delta=0.01)
+
+    def test_box_sits_on_the_png_point(self):
+        src = document(generator(
+            blob("title3d_gen3.bin"), center=("-0.2", "0.25"), shadow=False, blur=False))
+        out, sides = title3d.rewrite(src, "psd", "Reel")
+        text = out.decode("utf-8")
+        self.assertNotIn("<effectid>basic</effectid>", text)
+        self.assertNotIn("-0.2", text)
+        layers = psd_layers(sides[0][1])
+        self.assertEqual(len(layers), 1)
+        self.assertEqual(layers[0]["text"], "OFFSET CREDIT LINE")
+        x, y = layers[0]["pos"]
+        box_w, box_h = layers[0]["box"]
+        # Frame center plus horiz -0.2 and vert +0.25. +Y is down.
+        self.assertAlmostEqual(x + box_w / 2.0, 960 + (-0.2 * 1920), delta=1)
+        self.assertAlmostEqual(y + box_h / 2.0, 540 + (0.25 * 1080), delta=1)
+
+    def test_blank_line_keeps_the_gap(self):
+        title = title3d.Title(
+            "TOP\n\nBOTTOM",
+            (title3d.Face(20, (235, 235, 235), "Cochin"),
+             title3d.Face(20, (235, 235, 235), "Cochin"),
+             title3d.Face(20, (235, 235, 235), "Cochin")))
+        layers = psd_layers(title3d._render_psd(title, title3d.Motion(), 1920, 1080))
+        self.assertEqual([layer["text"] for layer in layers], ["TOP", "BOTTOM"])
+        self.assertGreater(layers[1]["pos"][1], layers[0]["pos"][1] + title3d._font_pixels(20, 1080))
+
+    def test_resolve_sees_each_line_and_a_transparent_card(self):
+        if not title3d.png_available():
+            self.skipTest("Pillow is not installed")
+        title = title3d.Title(
+            "RED\nBLUE",
+            (title3d.Face(48, (220, 0, 0), "Helvetica"),
+             title3d.Face(48, (0, 0, 220), "Helvetica")))
+        data = title3d._render_psd(title, title3d.Motion(), 640, 360)
+        turned = title3d._render_psd(
+            title, title3d.Motion(rotation=90), 640, 360)
+        self.assertIn(b"TextIndexlong\xff\xff\xff\xff", data)
+        self.assertNotIn(b"TextIndexlong\x00\x00\x00\x01", data)
+        picture = _decode_psd(data)
+        self.assertEqual(picture["channels"], 4)
+        self.assertEqual(picture["size"], (640, 360))
+        self.assertEqual(len(picture["layers"]), 2)
+        self.assertEqual(picture["merged"][0][0], 0)
+        self.assertEqual(picture["merged"][3][0], 0)
+        self.assertEqual(picture["merged"][3][-1], 0)
+        card_red, card_blue = _ink_counts(*picture["merged"])
+        self.assertGreater(card_red, 20)
+        self.assertGreater(card_blue, 20)
+        for layer in picture["layers"]:
+            self.assertEqual(layer["bounds"], (0, 0, 360, 640))
+            self.assertEqual([cid for cid, _length in layer["channels"]], [-1, 0, 1, 2])
+            self.assertEqual(layer["planes"][0][0], 0)
+        first_red, first_blue = _layer_ink(picture["layers"][0])
+        second_red, second_blue = _layer_ink(picture["layers"][1])
+        self.assertGreater(first_red, 10)
+        self.assertEqual(first_blue, 0)
+        self.assertGreater(second_blue, 10)
+        self.assertEqual(second_red, 0)
+        self.assertEqual(_decode_psd(turned)["merged"], picture["merged"])
+        layers = psd_layers(data)
+        self.assertEqual([layer["text"] for layer in layers], ["RED", "BLUE"])
+        self.assertAlmostEqual(layers[0]["layer_fill"], 1.0, delta=0.001)
+        self.assertAlmostEqual(layers[1]["layer_fill"], 1.0, delta=0.001)
+
+    def test_rotation_stays_on_the_clip(self):
+        src = document(generator(
+            blob("title3d_gen3.bin"), center=("-0.2", "0.25"), shadow=True, blur=False,
+            rotation="12.5"))
+        out, _sides = title3d.rewrite(src, "psd", "Reel")
+        text = out.decode("utf-8")
+        self.assertIn("<effectid>basic</effectid>", text)
+        self.assertIn("<value>12.5</value>", text)
+        self.assertIn("<value>100</value>", text)
+        self.assertIn("<horiz>0</horiz>", text)
+        self.assertIn("<vert>0</vert>", text)
+        self.assertNotIn("-0.2", text)
+        self.assertIn("dropshadow", text)
 
 
 if __name__ == "__main__":

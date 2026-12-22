@@ -41,15 +41,47 @@ for dist in importlib.metadata.distributions():
     if name and name.lower() not in BUILD_ONLY:
         datas += copy_metadata(name)
 
+def _photoshopapi_binaries():
+    """The native module lives in photoshopapi/lib. The package loads it with
+    ``from .lib.photoshopapi import *``, which PyInstaller does not always follow."""
+    import importlib.util
+    found_spec = importlib.util.find_spec("photoshopapi")
+    if found_spec is None or not found_spec.origin:
+        raise SystemExit(
+            "Refusing to build without photoshopapi. "
+            "Install packaging/requirements-desktop.txt.")
+    root = os.path.dirname(found_spec.origin)
+    found = []
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            if name.endswith((".so", ".pyd", ".dylib", ".dll")):
+                src = os.path.join(dirpath, name)
+                dest = os.path.join("photoshopapi", os.path.relpath(dirpath, root))
+                found.append((src, dest))
+    if not found:
+        raise SystemExit("Refusing to build: photoshopapi has no native module.")
+    return found
+
+
+_psd_imports = ["numpy", "photoshopapi"]
+import importlib.util
+for _psd_name in ("photoshopapi.lib.photoshopapi", "photoshopapi.lib64.photoshopapi"):
+    try:
+        if importlib.util.find_spec(_psd_name) is not None:
+            _psd_imports.append(_psd_name)
+    except ModuleNotFoundError:
+        pass
+
 sys.path.insert(0, ROOT)           # so the converter's modules can be listed below
 a = Analysis(
     [os.path.join(ROOT, "desktop.py")],
     pathex=[ROOT],
     datas=datas,
+    binaries=_photoshopapi_binaries(),
     # the converter imports some modules inside functions; list them all to be safe
     hiddenimports=collect_submodules("orchestrator") + collect_submodules("webapp") + [
         "PIL", "PIL.Image", "PIL.ImageDraw", "PIL.ImageFont",
-    ],
+    ] + _psd_imports,
     excludes=["unittest", "pydoc", "test"],
 )
 pyz = PYZ(a.pure)

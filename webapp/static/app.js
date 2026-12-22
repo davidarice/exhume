@@ -244,6 +244,9 @@
     const png = el.titles.querySelector('option[value="png"]');
     png.disabled = project.titles_png !== true;
     if (png.disabled && el.titles.value === 'png') el.titles.value = 'original';
+    const psd = el.titles.querySelector('option[value="psd"]');
+    psd.disabled = project.titles_psd !== true;
+    if (psd.disabled && el.titles.value === 'psd') el.titles.value = 'original';
     updateTitleNote();
     show('ready');
     syncSelection();
@@ -333,12 +336,16 @@
     resolve: 'Words become a text generator Resolve can edit. The 3D faces are not copied.',
     premiere: 'Words become a Premiere graphic you can edit. The 3D faces are not copied.',
     png: 'Each title is a full-frame still with a transparent background. The words are not editable. The stills sit in a folder next to the XML, and Resolve asks for that folder when it imports.',
+    psd: 'Each title is a Photoshop file with one text layer per line. Resolve displays the picture on import, and Premiere shows the picture as well. Open the file in Photoshop to change the words. The font has to be installed for Photoshop to keep the face. The files sit in a folder next to the XML, and Resolve asks for that folder when it imports.',
   };
 
   function updateTitleNote() {
     let note = TITLE_NOTES[el.titles.value] || '';
     if (state.project && state.project.titles_png !== true) {
       note += ' Transparent PNG titles need the desktop app, which draws the stills.';
+    }
+    if (state.project && state.project.titles_psd !== true) {
+      note += ' Editable PSD titles need the desktop app, which writes the Photoshop files.';
     }
     el.titlesNote.textContent = note;
   }

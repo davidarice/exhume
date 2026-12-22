@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Title 3D can come across as ordinary titles.** On the sequence screen, leave Title 3D as Final Cut wrote it, or turn each one into editable text for Resolve, editable text for Premiere, or a transparent PNG. The PNG is a picture of the words, so they are not editable. The default is unchanged, and that export stays byte for byte what it was.
+- **Title 3D can be a Photoshop file.** Each title is one transparent PSD with a text layer per line, plus the picture Resolve displays on import. Open the file in Photoshop to change the words. The font has to be installed there for the face to stay.
 
 ## 2.1.3 — 2026-10-19
 

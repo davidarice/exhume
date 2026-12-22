@@ -18,6 +18,8 @@ import io
 import json
 import os
 import re
+import struct
+import tempfile
 from collections import Counter
 from dataclasses import dataclass
 from urllib.parse import quote
@@ -27,7 +29,12 @@ try:
 except ImportError:  # source runs do not require Pillow; the desktop app does
     Image = ImageDraw = ImageFont = None
 
-MODES = ("original", "premiere", "resolve", "png")
+try:
+    import photoshopapi as psapi
+except (ImportError, OSError):  # source runs do not require it; the desktop app does
+    psapi = None
+
+MODES = ("original", "premiere", "resolve", "png", "psd")
 
 # Boris sizes are points on a 360-line frame. A 1080-line sequence is x3.
 _FRAME_REF = 360.0
@@ -110,6 +117,11 @@ def png_available():
     return Image is not None
 
 
+def psd_available():
+    """True when this interpreter can write Photoshop text layers."""
+    return psapi is not None
+
+
 def private_decode(text):
     """Inverse of ``xmeml_emit.private_encode`` (the ``H:`` uuencode-like form)."""
     cleaned = "".join(text.split())
@@ -152,11 +164,12 @@ def parse_title(blob):
 
 
 def rewrite(xml, mode, stem="sequence"):
-    """Replace Title 3D items. ``mode`` is original, premiere, resolve or png.
+    """Replace Title 3D items.
 
-    Returns ``(xml_bytes, sidecars)``. Sidecars are ``(relative path, bytes)``
-    and are empty except in png mode, where each still is
-    ``{stem} titles/NN.png`` beside the sequence XML.
+    ``mode`` is original, premiere, resolve, png or psd. Returns
+    ``(xml_bytes, sidecars)``. Sidecars are ``(relative path, bytes)`` and are
+    empty except in png and psd mode, where each card is
+    ``{stem} titles/card-a.png`` or ``.psd`` beside the sequence XML.
     """
     if mode not in MODES:
         raise TitleError("unknown titles mode %r" % (mode,))
@@ -186,6 +199,10 @@ def rewrite(xml, mode, stem="sequence"):
             raise TitleError(
                 "Drawing transparent title stills needs Pillow, which the desktop "
                 "app includes. Editable titles do not need it.")
+        if mode == "psd" and psapi is None:
+            raise TitleError(
+                "Writing editable Photoshop titles needs the desktop app, "
+                "which writes the Photoshop files.")
         rewritten, files = _convert_item(chunk, title, mode, stem, number, width, height)
         parts.append(rewritten)
         sidecars.extend(files)
@@ -483,6 +500,13 @@ def _convert_item(item, title, mode, stem, number, width, height):
         return _as_text(item, title, height, motion), []
     if mode == "premiere":
         return _as_graphic(item, title, elements, motion, width, height, number), []
+    if mode == "psd":
+        name = _card_filename(number, "psd")
+        rel = "%s titles/%s" % (stem, name)
+        data = _render_psd(title, motion, width, height)
+        clip = _as_still(item, title, elements, rel, width, height, number,
+                         display_name=name, rotation=motion.rotation)
+        return clip, [(rel, data)]
     rel = "%s titles/%s" % (stem, _card_filename(number))
     png = _render_png(title, motion, width, height)
     return _as_still(item, title, elements, rel, width, height, number), [(rel, png)]
@@ -493,7 +517,7 @@ def _font_pixels(boris_size, frame_height, scale=100.0):
     return max(1, int(round(px)))
 
 
-def _card_filename(number):
+def _card_filename(number, ext="png"):
     """``card-a.png``, ``card-b.png``, and so on.
 
     A digit anywhere in the name makes Resolve treat the still as one frame of
@@ -504,7 +528,7 @@ def _card_filename(number):
     while n > 0:
         n, rem = divmod(n - 1, 26)
         chars.append(chr(ord("a") + rem))
-    return "card-" + "".join(reversed(chars)) + ".png"
+    return "card-" + "".join(reversed(chars)) + "." + ext
 
 
 def _format_num(value):
@@ -862,11 +886,31 @@ def _graphic_value(words, font, pixels, color):
     return base64.b64encode(b"\x0f\x0f\x00\x00\x00\x00\x00\x00" + raw).decode("ascii")
 
 
-def _as_still(item, title, elements, rel, width, height, number):
-    """A full-frame straight-alpha still. Basic Motion is baked into the pixels."""
+def _rotation_filter(rotation):
+    """Basic Motion that only turns the clip. The point size already includes scale."""
+    return (
+        "<filter><effect><name>Basic Motion</name><effectid>basic</effectid>"
+        "<parameter><parameterid>scale</parameterid><name>Scale</name>"
+        "<value>100</value></parameter>"
+        "<parameter><parameterid>rotation</parameterid><name>Rotation</name>"
+        "<value>%s</value></parameter>"
+        "<parameter><parameterid>center</parameterid><name>Center</name><value>"
+        "<horiz>0</horiz><vert>0</vert></value></parameter>"
+        "</effect></filter>" % _format_num(rotation)
+    )
+
+
+def _as_still(item, title, elements, rel, width, height, number,
+              display_name=None, rotation=0.0):
+    """A full-frame straight-alpha clip.
+
+    The PNG bakes placement into the pixels, so it passes no display name and
+    no rotation and Basic Motion stays off. A PSD names the file without digits
+    and, when the generator was turned, leaves that rotation on the clip.
+    """
     label = _xml_escape(title.lines()[0])
     file_id = "exhume-title-%02d" % number
-    filename = "%02d.png" % number
+    filename = display_name or ("%02d.png" % number)
     duration = _pick(elements, "duration") or "<duration>1</duration>"
     rate = _pick(elements, "rate") or "<rate><timebase>24</timebase><ntsc>TRUE</ntsc></rate>"
     # file://localhost/<relative> is an absolute path at the disk root, so the
@@ -890,7 +934,10 @@ def _as_still(item, title, elements, rel, width, height, number):
     lines.append("\t\t\t<alpha>straight</alpha>")
     lines.append("\t\t</samplecharacteristics></video></media>")
     lines.append("\t</file>")
-    lines.extend(_tail_lines(elements, _kept_filters(elements, {"basic"})))
+    filters = _kept_filters(elements, {"basic"})
+    if abs(rotation) > 0.01:
+        filters.insert(0, _rotation_filter(rotation))
+    lines.extend(_tail_lines(elements, filters))
     lines.append("</clipitem>")
     return "\n".join(lines)
 
@@ -1020,36 +1067,362 @@ def _text_width(font, text):
     return float(box[2] - box[0])
 
 
-def _render_png(title, motion, width, height):
+def _draw_upright(title, motion, width, height):
+    """The PNG's pixels before rotation, and one full-frame image per line.
+
+    Rotation stays out of these pixels. The PNG turns the composite afterwards.
+    A PSD keeps the words upright and leaves the turn on the clip.
+    """
     if Image is None:
         raise TitleError(
             "Drawing transparent title stills needs Pillow, which the desktop app includes.")
-    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    styles = title.line_styles()
     cx = width / 2.0 + motion.horiz * width
     cy = height / 2.0 + motion.vert * height
     prepared = []
-    for style in styles:
+    for style in title.line_styles():
         pixels = _font_pixels(style.size, height, motion.scale)
         font = _load_font(style.font, pixels)
         ascent, descent = _metrics(font)
         prepared.append((style, font, ascent, descent, _text_width(font, style.text)))
     total = sum(ascent + descent for _style, _font, ascent, descent, _width in prepared)
     top = cy - total / 2.0
-    draw = ImageDraw.Draw(image)
-    y = top
-    for style, font, ascent, descent, text_width in prepared:
-        baseline = y + ascent
-        x = cx - text_width / 2.0
-        fill = (style.color[0], style.color[1], style.color[2], 255)
-        try:
-            draw.text((x, baseline), style.text, font=font, fill=fill, anchor="ls")
-        except TypeError:
-            draw.text((x, y), style.text, font=font, fill=fill)
-        y += ascent + descent
+
+    def paint(only):
+        image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        y = top
+        for index, (style, font, ascent, descent, text_width) in enumerate(prepared):
+            if only is None or index == only:
+                baseline = y + ascent
+                x = cx - text_width / 2.0
+                fill = (style.color[0], style.color[1], style.color[2], 255)
+                try:
+                    draw.text((x, baseline), style.text, font=font, fill=fill, anchor="ls")
+                except TypeError:
+                    draw.text((x, y), style.text, font=font, fill=fill)
+            y += ascent + descent
+        return image
+
+    lines = [paint(index) for index, (style, _font, _ascent, _descent, _width) in enumerate(prepared)
+             if style.text]
+    return paint(None), lines, cx, cy
+
+
+def _render_png(title, motion, width, height):
+    image, _lines, cx, cy = _draw_upright(title, motion, width, height)
     if abs(motion.rotation) > 0.01:
         resample = getattr(getattr(Image, "Resampling", Image), "BICUBIC")
         image = image.rotate(-motion.rotation, resample=resample, center=(cx, cy))
     buf = io.BytesIO()
     image.save(buf, format="PNG")
     return buf.getvalue()
+
+
+def _line_metrics(font_name, pixels, text):
+    """Ascent, descent and ink width. The PNG stacks these em boxes.
+
+    Without Pillow the box is the point size tall and a character wide per
+    letter, which is enough that center justification does not wrap the line.
+    """
+    if Image is not None:
+        font = _load_font(font_name, pixels)
+        ascent, descent = _metrics(font)
+        return ascent, descent, _text_width(font, text)
+    return float(pixels), 0.0, float(len(text) * pixels)
+
+
+def _packbits(row):
+    """Pack one scanline. A row of a video frame stays well under 65535 bytes."""
+    out = bytearray()
+    index = 0
+    length = len(row)
+    while index < length:
+        if index + 1 < length and row[index] == row[index + 1]:
+            end = index + 1
+            while end < length and end - index < 128 and row[end] == row[index]:
+                end += 1
+            run = end - index
+            out.append((1 - run) & 0xFF)
+            out.append(row[index])
+            index = end
+            continue
+        end = index + 1
+        while end < length and end - index < 128:
+            if end + 1 < length and row[end] == row[end + 1]:
+                break
+            end += 1
+        literal = end - index
+        out.append(literal - 1)
+        out.extend(row[index:end])
+        index = end
+    if len(out) > 65535:
+        raise TitleError("The Photoshop preview could not be written.")
+    return bytes(out)
+
+
+def _rle_plane(plane, width, height):
+    """One channel: compression, then this channel's row sizes, then the rows."""
+    counts = []
+    packed = bytearray()
+    for y in range(height):
+        blob = _packbits(plane[y * width:(y + 1) * width])
+        counts.append(len(blob))
+        packed.extend(blob)
+    header = struct.pack(">H", 1)
+    sizes = b"".join(struct.pack(">H", count) for count in counts)
+    return header + sizes + packed
+
+
+def _rle_merged(planes, width, height):
+    """The flat picture: every row size first, then the rows. Order is R, G, B, A."""
+    counts = []
+    packed = bytearray()
+    for plane in planes:
+        for y in range(height):
+            blob = _packbits(plane[y * width:(y + 1) * width])
+            counts.append(len(blob))
+            packed.extend(blob)
+    header = struct.pack(">H", 1)
+    sizes = b"".join(struct.pack(">H", count) for count in counts)
+    return header + sizes + packed
+
+
+def _write_psd(doc, path):
+    """The library prints the path it wrote. The export does not need that line."""
+    saved_out = os.dup(1)
+    saved_err = os.dup(2)
+    try:
+        with open(os.devnull, "w") as sink:
+            os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
+            doc.write(path)
+    finally:
+        os.dup2(saved_out, 1)
+        os.dup2(saved_err, 2)
+        os.close(saved_out)
+        os.close(saved_err)
+
+
+def _image_planes(image):
+    if image.mode != "RGBA":
+        image = image.convert("RGBA")
+    return [band.tobytes() for band in image.split()]
+
+
+def _psd_slice(data, offset, size):
+    if offset < 0 or size < 0 or offset + size > len(data):
+        raise TitleError("The Photoshop preview could not be written.")
+    return data[offset:offset + size]
+
+
+def _read_layers(data):
+    """Header size plus each layer record. Channel pixels follow the records."""
+    if len(data) < 26 or data[:4] != b"8BPS" or struct.unpack_from(">H", data, 4)[0] != 1:
+        raise TitleError("The Photoshop preview could not be written.")
+    _channels, height, width, depth, _mode = struct.unpack_from(">HIIHH", data, 12)
+    if depth != 8 or width < 1 or height < 1:
+        raise TitleError("The Photoshop preview could not be written.")
+    offset = 26
+    color_len = struct.unpack_from(">I", data, offset)[0]
+    offset += 4 + color_len
+    resource_len = struct.unpack_from(">I", data, offset)[0]
+    offset += 4 + resource_len
+    section_at = offset
+    section_len = struct.unpack_from(">I", data, offset)[0]
+    offset += 4
+    section_end = offset + section_len
+    _psd_slice(data, section_at, 4 + section_len)
+    info_len = struct.unpack_from(">I", data, offset)[0]
+    offset += 4
+    info_end = offset + info_len
+    if info_end > section_end:
+        raise TitleError("The Photoshop preview could not be written.")
+    layers = []
+    count = 0
+    if info_len >= 2:
+        count = struct.unpack_from(">h", data, offset)[0]
+        offset += 2
+        for _index in range(abs(count)):
+            _psd_slice(data, offset, 18)
+            _top, _left, _bottom, _right, nch = struct.unpack_from(">iiiiH", data, offset)
+            chan_at = offset + 18
+            _psd_slice(data, chan_at, 6 * nch)
+            channels_here = []
+            for chan in range(nch):
+                cid, clen = struct.unpack_from(">hI", data, chan_at + 6 * chan)
+                channels_here.append((cid, clen))
+            tail_at = chan_at + 6 * nch
+            _psd_slice(data, tail_at, 16)
+            if data[tail_at:tail_at + 4] != b"8BIM":
+                raise TitleError("The Photoshop preview could not be written.")
+            extra = struct.unpack_from(">I", data, tail_at + 12)[0]
+            record_end = tail_at + 16 + extra
+            layers.append({
+                "channels": channels_here,
+                "tail": _psd_slice(data, tail_at, record_end - tail_at),
+                "record": _psd_slice(data, offset, record_end - offset),
+            })
+            offset = record_end
+        for layer in layers:
+            blobs = []
+            for _cid, clen in layer["channels"]:
+                blobs.append(_psd_slice(data, offset, clen))
+                offset += clen
+            layer["blobs"] = blobs
+        if offset > info_end:
+            raise TitleError("The Photoshop preview could not be written.")
+    return {
+        "height": height,
+        "width": width,
+        "section_at": section_at,
+        "count": count,
+        "layers": layers,
+        "after": data[info_end:section_end],
+    }
+
+
+# Photoshop's save stores -1 here. A text layer left at 1, with no pixels of
+# its own, is a file Resolve will not open.
+_TEXT_INDEX_LIVE = b"TextIndexlong\x00\x00\x00\x01"
+_TEXT_INDEX_SAVED = b"TextIndexlong\xff\xff\xff\xff"
+
+
+def _attach_preview(data, composite, line_images):
+    """Put a picture on each text layer, and the whole card in the merged image.
+
+    Resolve displays the merged image. It reports a text layer with an empty
+    box as media offline, which is why a Photoshop save used to be required:
+    that save rasters each line and writes the flat picture. Each layer gets
+    only its own line, so Photoshop does not stack copies of the whole card.
+    """
+    parsed = _read_layers(data)
+    width = parsed["width"]
+    height = parsed["height"]
+    if composite.size != (width, height):
+        raise TitleError("The Photoshop preview could not be written.")
+    for image in line_images:
+        if image.size != (width, height):
+            raise TitleError("The Photoshop preview could not be written.")
+    empty = [layer for layer in parsed["layers"] if not layer["channels"]]
+    chosen = line_images if len(line_images) == len(empty) else [composite] * len(empty)
+    assigned = {id(layer): image for layer, image in zip(empty, chosen)}
+    records = []
+    blobs = []
+    for layer in parsed["layers"]:
+        image = assigned.get(id(layer))
+        if image is None:
+            records.append(layer["record"])
+            blobs.extend(layer["blobs"])
+            continue
+        red, green, blue, alpha = _image_planes(image)
+        # Layer channels are alpha, red, green, blue. -1 is the alpha id.
+        planes = (alpha, red, green, blue)
+        ids = (-1, 0, 1, 2)
+        encoded = [_rle_plane(plane, width, height) for plane in planes]
+        info = b"".join(struct.pack(">hI", cid, len(blob)) for cid, blob in zip(ids, encoded))
+        tail = layer["tail"].replace(_TEXT_INDEX_LIVE, _TEXT_INDEX_SAVED)
+        records.append(struct.pack(">iiiiH", 0, 0, height, width, 4) + info + tail)
+        blobs.extend(encoded)
+    if parsed["layers"]:
+        body = struct.pack(">h", parsed["count"]) + b"".join(records) + b"".join(blobs)
+        if len(body) % 2:
+            body += b"\x00"
+    else:
+        body = b""
+    layer_info = struct.pack(">I", len(body)) + body
+    section = layer_info + parsed["after"]
+    merged = _rle_merged(_image_planes(composite), width, height)
+    return (
+        data[:12]
+        + struct.pack(">H", 4)
+        + data[14:parsed["section_at"]]
+        + struct.pack(">I", len(section))
+        + section
+        + merged
+    )
+
+
+def _layer_name(text, used):
+    base = text.replace("\x00", "").strip() or "Line"
+    if len(base) > 250:
+        base = base[:250]
+    count = used.get(base, 0) + 1
+    used[base] = count
+    if count == 1:
+        return base
+    suffix = " %d" % count
+    return base[:250 - len(suffix)] + suffix
+
+
+def _render_psd(title, motion, width, height):
+    """One transparent Photoshop document, one text layer per line.
+
+    The stack matches the PNG: em boxes, no extra leading, centered on the
+    Basic Motion point. The font value is the PostScript name Boris stored.
+    72 dpi makes the point size the same number of pixels the PNG draws.
+    Each layer also holds a picture of its own line, and the file holds the
+    whole card, which is the picture Resolve displays.
+    """
+    if psapi is None:
+        raise TitleError(
+            "Writing editable Photoshop titles needs the desktop app, "
+            "which writes the Photoshop files.")
+    styles = title.line_styles()
+    cx = width / 2.0 + motion.horiz * width
+    cy = height / 2.0 + motion.vert * height
+    prepared = []
+    for style in styles:
+        pixels = _font_pixels(style.size, height, motion.scale)
+        ascent, descent, ink = _line_metrics(style.font, pixels, style.text)
+        prepared.append((style, pixels, ascent, descent, ink))
+    total = sum(ascent + descent for _style, _pixels, ascent, descent, _ink in prepared)
+    top = cy - total / 2.0
+    doc = psapi.LayeredFile_8bit(psapi.enum.ColorMode.rgb, int(width), int(height))
+    doc.dpi = 72.0
+    y = top
+    names = {}
+    for style, pixels, ascent, descent, ink in prepared:
+        box_h = max(1.0, ascent + descent)
+        if style.text:
+            # A box only as wide as the ink clips the side bearings and can wrap
+            # a center-justified line. A frame-wide box stays on the same center.
+            box_w = max(float(width), ink + 2.0 * pixels)
+            red, green, blue = style.color
+            layer = psapi.TextLayer_8bit(
+                layer_name=_layer_name(style.text, names),
+                text=style.text,
+                font=style.font or "Helvetica",
+                font_size=float(pixels),
+                # Official channel order is alpha, red, green, blue.
+                fill_color=[1.0, red / 255.0, green / 255.0, blue / 255.0],
+                position_x=cx - box_w / 2.0,
+                position_y=y,
+                box_width=box_w,
+                box_height=box_h,
+            )
+            layer.style_all().set_auto_leading(False).set_leading(box_h)
+            layer.paragraph_all().set_justification(psapi.enum.Justification.Center)
+            # Photoshop's layer Fill is a separate slider from the text colour.
+            # A new text layer comes back at 0, which hides the words.
+            layer.fill = 1.0
+            doc.add_layer(layer)
+        y += box_h
+    fd, path = tempfile.mkstemp(suffix=".psd")
+    os.close(fd)
+    os.remove(path)
+    try:
+        _write_psd(doc, path)
+        with open(path, "rb") as fh:
+            data = fh.read()
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+    if not data.startswith(b"8BPS"):
+        raise TitleError("The Photoshop file was not written.")
+    if Image is None:
+        return data
+    composite, lines, _cx, _cy = _draw_upright(title, motion, width, height)
+    try:
+        return _attach_preview(data, composite, lines)
+    except (struct.error, ValueError, IndexError) as exc:
+        raise TitleError("The Photoshop preview could not be written.") from exc

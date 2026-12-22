@@ -181,7 +181,7 @@ def _scan_worker(path):
 def _convert_worker(path, parts, mode):
     """Export the selected sequences (by UUID, else by name) as their own xmeml documents, parsing
     the project once. `parts` is a list of (index, which, out_path). `mode` is how Title 3D
-    generators are written: original, premiere, resolve or png. Returns
+    generators are written: original, premiere, resolve, png or psd. Returns
     {index: {"bytes", "sidecars"}} where sidecars are paths relative to the XML's folder."""
     from orchestrator import title3d, xmeml_emit
     doc = _load(path)
@@ -236,9 +236,10 @@ def _job_state(job):
         return {"status": "error", "error": job["error"]}
     if job["sequences"] is None:
         return {"status": "parsing"}
-    from orchestrator.title3d import png_available
+    from orchestrator.title3d import png_available, psd_available
     return {"status": "ready", "filename": job["filename"], "size": job["size"],
-            "sequences": job["sequences"], "titles_png": png_available()}
+            "sequences": job["sequences"], "titles_png": png_available(),
+            "titles_psd": psd_available()}
 
 
 def _convert_state(conv):
@@ -553,13 +554,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "bad indices"}, 400)
         indices = sorted(set(indices))
         mode = req.get("titles") or "original"
-        if not isinstance(mode, str) or mode not in ("original", "premiere", "resolve", "png"):
+        from orchestrator.title3d import MODES, png_available, psd_available
+        if not isinstance(mode, str) or mode not in MODES:
             return self._json({"error": "bad titles"}, 400)
-        if mode == "png":
-            from orchestrator.title3d import png_available
-            if not png_available():
-                return self._json({"error": "Transparent PNG titles need the desktop app, "
-                                             "which draws the stills."}, 400)
+        if mode == "png" and not png_available():
+            return self._json({"error": "Transparent PNG titles need the desktop app, "
+                                         "which draws the stills."}, 400)
+        if mode == "psd" and not psd_available():
+            return self._json({"error": "Editable PSD titles need the desktop app, "
+                                         "which writes the Photoshop files."}, 400)
 
         conv_id = uuid.uuid4().hex
         # per-conversion subdir: repeat converts of one job never share paths
@@ -614,8 +617,8 @@ class Handler(BaseHTTPRequestHandler):
             if part is None:
                 return self._json({"error": "unknown sequence index"}, 404)
             parts = [part]
-        # A single sequence with no stills is the XML itself. Stills travel beside
-        # that XML, so a PNG-mode download is a zip even when only one sequence was chosen.
+        # A single sequence with no sidecars is the XML itself. PNG and PSD files
+        # travel beside that XML, so those downloads are a zip even for one sequence.
         if len(parts) == 1 and not parts[0].get("sidecars"):
             return self._file(parts[0]["path"], "application/xml", parts[0]["name"])
 
